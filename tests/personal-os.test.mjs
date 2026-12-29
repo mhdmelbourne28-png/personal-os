@@ -192,6 +192,11 @@ test('HTTP server: health, contracts, fail-closed auth, webhook handshakes, and 
       ['GET', '/api/mobile/widget-snapshot'],
       ['POST', '/api/studio/video/storyboard'],
       ['POST', '/api/studio/video/generate'],
+      ['POST', '/api/studio/video/evaluate'],
+      ['POST', '/api/studio/video/enhance-loop'],
+      ['POST', '/api/studio/film/blueprint'],
+      ['POST', '/api/studio/film/tts'],
+      ['POST', '/api/studio/film/score'],
     ]) {
       const r = await fetch(`${srv.baseUrl}${protectedPath}`, {
         method,
@@ -206,6 +211,8 @@ test('HTTP server: health, contracts, fail-closed auth, webhook handshakes, and 
     assert.equal(studioCapRes.status, 200);
     const studioCaps = await studioCapRes.json();
     assert.equal(studioCaps.nativeVideoModel, 'gemini-omni-1.2-flash');
+    assert.equal(studioCaps.qualityGateAvailable, true);
+    assert.equal(studioCaps.autoEnhanceLoopAvailable, true);
     assert.equal(studioCaps.googleFlowPublicApiAvailable, false);
     assert.equal(studioCaps.featuredVideoUrl, '/media/lord_shiva_teaser_30s.mp4');
 
@@ -445,4 +452,35 @@ test('Phase 5A PWA assets and Phase 5B Android Companion Health Connect & Glance
 
   const posterBytes = fs.readFileSync(path.join(ROOT, 'public/media/lord_shiva_poster.jpg'));
   assert.deepEqual(Array.from(posterBytes.subarray(0, 2)), [0xff, 0xd8], 'Poster must be valid JPEG');
+});
+
+test('All 10 HRCM affirmations + Quick Rule 4 Tip are stored verbatim with 360-char non-truncation cap', () => {
+  const clientSrc = fs.readFileSync(path.join(ROOT, 'src/services/morningRitual.ts'), 'utf8');
+  const serverSrc = fs.readFileSync(path.join(ROOT, 'server.js'), 'utf8');
+
+  const expectedLines = [
+    'Thank you, Universe! I am deeply grateful, happy, and energized for my strong, capable body, my steady breath, and my natural ability to move freely every single day.',
+    'Thank you, Universe! I am overjoyed, proud, and deeply satisfied now that I have happily and easily achieved and effortlessly maintain my ideal body weight of 75 kgs by today, 19th May, 2027.',
+    'I genuinely love exercising and moving my body through Surya Namskar & Core Strength every single day; every workout fills me with exhilaration, pride, and unstoppable momentum!',
+    'Thank you, Universe! I am truly grateful and comforted by the loving, respectful bond I share with my parents, my family members, and my loyal, trustworthy friends who fill my life with joy and support.',
+    'Thank you, Universe! I am deeply thrilled and fulfilled in an extraordinary, passionate, and harmonious marriage with Kinjal—we are true best friends overflowing with love, mutual respect, playful romance, and deep emotional intimacy every day.',
+    'I deeply love creating dedicated, joyful quality time with Kinjal, Teertha and Jianshi every week; showing up fully present with warmth, affection, and appreciation brings me immense happiness.',
+    'Thank you, Universe! I am exhilarated, proud, and deeply fulfilled now that I have happily and easily achieved my AI Automation Consultant & fully monetized YouTube Influencer by today, 31st Dec, 2028, thriving in a position that rewards my leadership and strengths.',
+    'I deeply love my work and joyfully deliver 10X value in every project, conversation, and deliverable; excellence is my natural standard because I truly love what I do!',
+    'Thank you, Universe! I am deeply grateful, peaceful, and joyful for all the money flowing into my life right now, for every bill I pay with ease, and for the savings, assets, and comfort I already enjoy.',
+    'Thank you, Universe! I am overjoyed and celebrating complete financial and time freedom—I now happily and easily receive 200,000 AUD every month in consistent passive income from my multiple thriving income streams and investments by today, 28th March, 2032.',
+  ];
+
+  const rule4Phrase =
+    'stand up in a powerful, open posture, take a couple of energizing breaths, feel genuine gratitude first, and speak all 10 aloud with high vocal energy';
+
+  for (const line of expectedLines) {
+    assert.ok(clientSrc.includes(line), `morningRitual.ts missing verbatim HRCM line: ${line.slice(0, 48)}`);
+    assert.ok(serverSrc.includes(line), `server.js missing verbatim HRCM line: ${line.slice(0, 48)}`);
+    assert.ok(line.length <= 360, `HRCM line exceeds 360-char cap: ${line.length}`);
+  }
+  assert.ok(clientSrc.includes(rule4Phrase), 'morningRitual.ts missing Quick Rule 4 Tip');
+  assert.ok(serverSrc.includes(rule4Phrase), 'server.js missing Quick Rule 4 Tip');
+  assert.match(clientSrc, /MAX_AFFIRMATION_LENGTH = 360/);
+  assert.match(serverSrc, /MAX_SERVER_AFFIRMATION_LENGTH = 360/);
 });

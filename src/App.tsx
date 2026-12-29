@@ -82,6 +82,13 @@ import type {
   VideoResolution,
   VideoStoryboard,
 } from './services/videoStudio';
+import type {
+  FeatureFilmBlueprint,
+  FilmResolution,
+  FilmTargetMinutes,
+  QualityLoopResult,
+  VideoQualityReport,
+} from './services/cinemaPipeline';
 import { GoogleAuthorizeButton } from './components/GoogleAuthorizeButton';
 import { SkillStudio } from './components/SkillStudio';
 import { AssistantHub } from './components/AssistantHub';
@@ -138,7 +145,7 @@ const NAV_ITEMS: Array<{ id: NavTab; label: string; shortLabel: string; icon: ty
   { id: 'assistant', label: 'AI Assistant', shortLabel: 'Assistant', icon: Bot },
   { id: 'workspace', label: '3-Account Hub', shortLabel: 'Accounts', icon: Layers },
   { id: 'reminders', label: 'Activities & Tasks', shortLabel: 'Tasks', icon: CheckCircle2 },
-  { id: 'studio', label: 'Video Studio', shortLabel: 'Studio', icon: Clapperboard },
+  { id: 'studio', label: 'Cinema Studio', shortLabel: 'Cinema', icon: Clapperboard },
   { id: 'health', label: 'Fitness Coach', shortLabel: 'Fitness', icon: HeartPulse },
   { id: 'goals', label: 'Future Goals', shortLabel: 'Goals', icon: Target },
   { id: 'automations', label: 'Automations', shortLabel: 'Flows', icon: Workflow },
@@ -799,6 +806,175 @@ export default function App() {
     } catch (err) {
       handleFirestoreError(err, OperationType.DELETE, `reminders/${r.id}`);
     }
+  }
+
+  async function handleFetchFilmBlueprint(params: {
+    idea: string;
+    targetMinutes: FilmTargetMinutes;
+    resolution: FilmResolution;
+    geminiApiKey?: string;
+  }): Promise<Partial<FeatureFilmBlueprint> | null> {
+    const activeUser = auth.currentUser;
+    if (!activeUser) return null;
+    const idToken = await activeUser.getIdToken();
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    };
+    if (params.geminiApiKey) headers['X-Gemini-Api-Key'] = params.geminiApiKey;
+    const resp = await fetch('/api/studio/film/blueprint', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        idea: params.idea,
+        targetMinutes: params.targetMinutes,
+        resolution: params.resolution,
+      }),
+    });
+    if (!resp.ok) return null;
+    return (await resp.json().catch(() => null)) as Partial<FeatureFilmBlueprint> | null;
+  }
+
+  async function handleSynthesizeFilmTts(params: {
+    lines: Array<{ speaker: string; style: string; text: string }>;
+    speakerVoices: Record<string, string>;
+    geminiApiKey?: string;
+  }): Promise<Blob> {
+    const activeUser = await ensureSignedIn();
+    if (!activeUser) throw new Error('Sign in with Google to audition Gemini 3.8 TTS voices.');
+    const idToken = await activeUser.getIdToken();
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    };
+    if (params.geminiApiKey) headers['X-Gemini-Api-Key'] = params.geminiApiKey;
+    const resp = await fetch('/api/studio/film/tts', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        lines: params.lines,
+        speakerVoices: params.speakerVoices,
+      }),
+    });
+    if (!resp.ok) {
+      const err = await resp.json().catch(() => ({}));
+      throw new Error(err.error || `Gemini 3.8 TTS failed (HTTP ${resp.status}).`);
+    }
+    return resp.blob();
+  }
+
+  async function handleComposeFilmScore(params: {
+    prompt: string;
+    geminiApiKey?: string;
+  }): Promise<Blob> {
+    const activeUser = await ensureSignedIn();
+    if (!activeUser) throw new Error('Sign in with Google to compose an orchestral score with Lyria 4.');
+    const idToken = await activeUser.getIdToken();
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    };
+    if (params.geminiApiKey) headers['X-Gemini-Api-Key'] = params.geminiApiKey;
+    const resp = await fetch('/api/studio/film/score', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ prompt: params.prompt }),
+    });
+    if (!resp.ok) {
+      const err = await resp.json().catch(() => ({}));
+      throw new Error(err.error || `Lyria 4 score failed (HTTP ${resp.status}).`);
+    }
+    return resp.blob();
+  }
+
+  async function handleEvaluateVideoQuality(params: {
+    target: 'lord_shiva_featured' | 'custom_prompt';
+    prompt: string;
+    resolution: FilmResolution | VideoResolution;
+    passThreshold: number;
+    geminiApiKey?: string;
+  }): Promise<VideoQualityReport> {
+    const activeUser = await ensureSignedIn();
+    if (!activeUser) throw new Error('Sign in with Google to run the Studio Quality-Gate Critic.');
+    const idToken = await activeUser.getIdToken();
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    };
+    if (params.geminiApiKey) headers['X-Gemini-Api-Key'] = params.geminiApiKey;
+    const resp = await fetch('/api/studio/video/evaluate', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        target: params.target,
+        prompt: params.prompt,
+        resolution: params.resolution,
+        passThreshold: params.passThreshold,
+      }),
+    });
+    if (!resp.ok) {
+      const err = await resp.json().catch(() => ({}));
+      throw new Error(err.error || `Quality evaluation failed (HTTP ${resp.status}).`);
+    }
+    return (await resp.json()) as VideoQualityReport;
+  }
+
+  async function handleRunQualityEnhanceLoop(params: {
+    prompt: string;
+    aspectRatio: VideoAspectRatio;
+    resolution: VideoResolution;
+    durationSeconds: 10 | 15;
+    passThreshold: number;
+    maxIterations: number;
+    geminiApiKey?: string;
+  }): Promise<QualityLoopResult> {
+    const activeUser = await ensureSignedIn();
+    if (!activeUser) throw new Error('Sign in with Google to run the Auto-Enhancement Loop.');
+    const idToken = await activeUser.getIdToken();
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    };
+    if (params.geminiApiKey) headers['X-Gemini-Api-Key'] = params.geminiApiKey;
+    const resp = await fetch('/api/studio/video/enhance-loop', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        prompt: params.prompt,
+        aspectRatio: params.aspectRatio,
+        resolution: params.resolution,
+        durationSeconds: params.durationSeconds,
+        passThreshold: params.passThreshold,
+        maxIterations: params.maxIterations,
+      }),
+    });
+    if (!resp.ok) {
+      const err = await resp.json().catch(() => ({}));
+      throw new Error(err.error || `Quality enhancement loop failed (HTTP ${resp.status}).`);
+    }
+    const blob = await resp.blob();
+    const disp = resp.headers.get('Content-Disposition') || '';
+    const match = disp.match(/filename="([^"]+)"/);
+    let roundsSummary: QualityLoopResult['roundsSummary'] = [];
+    const summaryB64 = resp.headers.get('X-Quality-Summary-B64');
+    if (summaryB64) {
+      try {
+        roundsSummary = JSON.parse(atob(summaryB64));
+      } catch {
+        roundsSummary = [];
+      }
+    }
+    return {
+      blob,
+      fileName: match?.[1] || `studio_certified_qc.mp4`,
+      model: resp.headers.get('X-Video-Model') || 'gemini-omni-1.2-flash',
+      bestScore: Number(resp.headers.get('X-Quality-Score') || 0),
+      passed: resp.headers.get('X-Quality-Passed') === 'true',
+      roundsExecuted: Number(resp.headers.get('X-Quality-Rounds') || roundsSummary.length || 1),
+      rollbackUsed: resp.headers.get('X-Quality-Rollback-Used') === 'true',
+      roundsSummary,
+      interactionId: resp.headers.get('X-Interaction-Id') || undefined,
+    };
   }
 
   async function handleFetchVideoStoryboard(params: {
@@ -1878,18 +2054,40 @@ export default function App() {
     }
   }
 
+  const nowDate = new Date();
+  const hour = nowDate.getHours();
+  const timeGreeting =
+    hour < 12 ? 'Good morning' : hour < 17 ? 'Good afternoon' : 'Good evening';
+  const formattedToday = nowDate.toLocaleDateString(undefined, {
+    weekday: 'long',
+    month: 'long',
+    day: 'numeric',
+  });
+
+  const sidebarGroups: Array<{ heading: string; tabs: NavTab[] }> = [
+    { heading: 'Command', tabs: ['command', 'assistant', 'workspace'] },
+    { heading: 'Daily OS', tabs: ['reminders', 'health', 'goals'] },
+    { heading: 'Studio & Agents', tabs: ['studio', 'automations', 'skill'] },
+  ];
+
   return (
-    <div className="flex min-h-screen flex-col bg-slate-950 text-slate-100 md:flex-row">
-      {/* Sidebar */}
-      <aside className="flex w-full shrink-0 flex-col border-b border-slate-800/80 bg-slate-950/90 md:w-64 md:border-r md:border-b-0">
+    <div className="atelier-shell flex min-h-screen flex-col text-slate-100 md:flex-row">
+      {/* Architectural Obsidian Sidebar */}
+      <aside className="flex w-full shrink-0 flex-col border-b border-white/[0.08] bg-[#0d0d10]/95 backdrop-blur-md md:w-64 md:border-r md:border-b-0">
         <div className="flex items-center justify-between gap-2 px-5 py-4 md:py-6">
           <div className="flex items-center gap-3">
-            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-sky-500 to-indigo-600 shadow-lg shadow-sky-500/20">
-              <Sparkles className="h-5 w-5 text-white" aria-hidden="true" />
+            <div className="flex h-9 w-9 items-center justify-center rounded-lg border border-white/[0.12] bg-[#16161b]">
+              <span
+                className="text-lg font-medium text-[#d8a84e]"
+                style={{ fontFamily: 'var(--font-display)' }}
+                aria-hidden="true"
+              >
+                P
+              </span>
             </div>
             <div>
-              <p className="text-sm font-bold tracking-tight text-white">Personal OS</p>
-              <p className="text-[11px] text-slate-400">Unified Command Center</p>
+              <p className="text-sm font-semibold tracking-tight text-slate-100">Personal OS</p>
+              <p className="text-[11px] text-slate-400">Executive &amp; Cinema Atelier</p>
             </div>
           </div>
 
@@ -1897,17 +2095,18 @@ export default function App() {
             <button
               type="button"
               onClick={() => void handleInstallPwa()}
-              className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-sky-500/35 bg-sky-500/10 px-2.5 py-1.5 text-xs font-medium text-sky-200 transition hover:bg-sky-500/20 md:hidden"
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-white/[0.12] bg-white/[0.04] px-2.5 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-white/[0.08] md:hidden"
             >
-              <Smartphone className="h-3.5 w-3.5" aria-hidden="true" />
+              <Smartphone className="h-3.5 w-3.5 text-[#d8a84e]" aria-hidden="true" />
               <span>Install</span>
             </button>
           )}
         </div>
 
+        {/* Mobile single-row scrollable nav */}
         <nav
-          aria-label="Primary navigation"
-          className="scrollbar-none flex gap-1 overflow-x-auto px-3 pb-3 md:flex-1 md:flex-col md:overflow-visible"
+          aria-label="Primary navigation mobile"
+          className="scrollbar-none flex gap-1 overflow-x-auto px-3 pb-2.5 md:hidden"
         >
           {NAV_ITEMS.map(({ id, label, icon: Icon }) => {
             const active = activeTab === id;
@@ -1917,27 +2116,59 @@ export default function App() {
                 type="button"
                 onClick={() => setActiveTab(id)}
                 aria-current={active ? 'page' : undefined}
-                className={`flex shrink-0 cursor-pointer items-center gap-2.5 rounded-xl px-3.5 py-2.5 text-sm font-medium transition ${
-                  active
-                    ? 'bg-sky-500/15 font-semibold text-sky-200 ring-1 ring-sky-400/50'
-                    : 'text-slate-400 hover:bg-slate-900 hover:text-slate-100'
-                }`}
+                className="atelier-nav-btn flex shrink-0 cursor-pointer items-center gap-2 rounded-lg px-3 py-2 text-xs font-medium"
               >
-                <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                 <span>{label}</span>
               </button>
             );
           })}
         </nav>
 
-        <div className="border-t border-slate-800/80 p-4">
+        {/* Desktop grouped architectural nav */}
+        <nav
+          aria-label="Primary navigation"
+          className="hidden flex-1 flex-col gap-5 overflow-y-auto px-3 pb-4 md:flex"
+        >
+          {sidebarGroups.map((group) => (
+            <div key={group.heading} className="space-y-1">
+              <p className="px-3 text-[10px] font-semibold uppercase tracking-[0.14em] text-slate-500">
+                {group.heading}
+              </p>
+              <div className="space-y-0.5">
+                {group.tabs.map((tabId) => {
+                  const navItem = NAV_ITEMS.find((item) => item.id === tabId)!;
+                  const Icon = navItem.icon;
+                  const active = activeTab === tabId;
+                  return (
+                    <button
+                      key={tabId}
+                      type="button"
+                      onClick={() => setActiveTab(tabId)}
+                      aria-current={active ? 'page' : undefined}
+                      className="atelier-nav-btn flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-3 py-2 text-[13px] font-medium"
+                    >
+                      <Icon
+                        className={`h-4 w-4 shrink-0 ${active ? 'text-[#d8a84e]' : 'text-slate-500'}`}
+                        aria-hidden="true"
+                      />
+                      <span>{navItem.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          ))}
+        </nav>
+
+        <div className="border-t border-white/[0.08] p-4">
           {!isStandalonePwa && (
             <button
               type="button"
               onClick={() => void handleInstallPwa()}
-              className="mb-3 hidden w-full cursor-pointer items-center justify-center gap-2 rounded-lg border border-sky-500/35 bg-sky-500/10 px-3 py-2 text-xs font-semibold text-sky-200 transition hover:bg-sky-500/20 md:flex"
+              className="mb-3 hidden w-full cursor-pointer items-center justify-center gap-2 rounded-lg border border-white/[0.12] bg-white/[0.03] px-3 py-2 text-xs font-medium text-slate-200 transition hover:bg-white/[0.07] md:flex"
             >
-              <Download className="h-3.5 w-3.5" aria-hidden="true" />
+              <Download className="h-3.5 w-3.5 text-[#d8a84e]" aria-hidden="true" />
               <span>{installPromptEvent ? 'Install App on Device' : 'Add to Phone Home Screen'}</span>
             </button>
           )}
@@ -1949,15 +2180,15 @@ export default function App() {
                   <img
                     src={user.photoURL}
                     alt=""
-                    className="h-8 w-8 rounded-full border border-slate-700"
+                    className="h-8 w-8 rounded-full border border-white/[0.14]"
                   />
                 ) : (
-                  <div className="flex h-8 w-8 items-center justify-center rounded-full bg-slate-800 text-xs font-semibold text-sky-300">
+                  <div className="flex h-8 w-8 items-center justify-center rounded-full border border-white/[0.12] bg-[#19191f] text-xs font-semibold text-[#d8a84e]">
                     {(user.displayName || user.email || 'U')[0].toUpperCase()}
                   </div>
                 )}
                 <div className="min-w-0">
-                  <p className="truncate text-xs font-semibold text-white">
+                  <p className="truncate text-xs font-semibold text-slate-100">
                     {user.displayName || 'Signed in'}
                   </p>
                   <p className="truncate text-[11px] text-slate-400">{user.email}</p>
@@ -1966,7 +2197,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={handleSignOut}
-                className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-lg border border-slate-800 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-300 transition hover:bg-slate-800 hover:text-white"
+                className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-lg border border-white/[0.09] bg-white/[0.02] px-3 py-1.5 text-xs font-medium text-slate-300 transition hover:bg-white/[0.06] hover:text-white"
               >
                 <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>Sign Out</span>
@@ -1984,7 +2215,7 @@ export default function App() {
                   href={standaloneUrl}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="flex items-center justify-center gap-1.5 text-xs font-medium text-sky-400 hover:text-sky-300"
+                  className="flex items-center justify-center gap-1.5 text-xs font-medium text-[#d8a84e] hover:underline"
                 >
                   <span>Open in Browser to Sign In</span>
                   <ExternalLink className="h-3 w-3" aria-hidden="true" />
@@ -1995,14 +2226,14 @@ export default function App() {
         </div>
       </aside>
 
-      {/* Main Content */}
-      <main className="mobile-main-pad flex-1 overflow-y-auto p-5 md:p-8">
-        <div className="mx-auto max-w-6xl space-y-6">
+      {/* Main Editorial Workspace */}
+      <main className="mobile-main-pad flex-1 overflow-y-auto px-4 py-6 sm:px-6 md:px-10 md:py-9">
+        <div className="mx-auto max-w-6xl space-y-7">
           {/* Status / Alert Banners */}
           {alertMessage && (
             <div
               role="alert"
-              className="flex items-start justify-between gap-4 rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-sm text-rose-200"
+              className="flex items-start justify-between gap-4 rounded-xl border border-rose-500/35 bg-rose-500/10 px-4 py-3 text-sm text-rose-200"
             >
               <div className="flex items-start gap-2.5">
                 <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
@@ -2011,7 +2242,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setAlertMessage(null)}
-                className="text-xs font-medium text-rose-300 hover:text-white"
+                className="cursor-pointer text-xs font-medium text-rose-300 hover:text-white"
               >
                 Dismiss
               </button>
@@ -2021,13 +2252,13 @@ export default function App() {
           {statusMessage && !alertMessage && (
             <div
               role="status"
-              className="flex items-center justify-between gap-4 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-2.5 text-xs font-medium text-emerald-200"
+              className="flex items-center justify-between gap-4 rounded-xl border border-emerald-500/25 bg-emerald-500/10 px-4 py-2.5 text-xs font-medium text-emerald-200"
             >
               <span>{statusMessage}</span>
               <button
                 type="button"
                 onClick={() => setStatusMessage(null)}
-                className="text-emerald-300 hover:text-white"
+                className="cursor-pointer text-emerald-300 hover:text-white"
               >
                 Dismiss
               </button>
@@ -2035,13 +2266,16 @@ export default function App() {
           )}
 
           {!user && authReady && (
-            <div className="flex flex-col justify-between gap-4 rounded-2xl border border-sky-500/30 bg-gradient-to-r from-sky-500/10 via-slate-900 to-indigo-500/10 p-5 sm:flex-row sm:items-center">
-              <div>
-                <h1 className="text-lg font-semibold text-white">
-                  Orchestrate your accounts, schedule, fitness & goals in one view
-                </h1>
-                <p className="mt-1 text-sm text-slate-300">
-                  Explore the command center below. Sign in with Google whenever you are ready to save reminders, goals, health logs, or connect your 3 accounts.
+            <div className="atelier-surface flex flex-col justify-between gap-4 rounded-2xl p-5 sm:flex-row sm:items-center">
+              <div className="max-w-xl">
+                <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-[#d8a84e]">
+                  Private Cloud Sync
+                </p>
+                <p className="mt-1 text-base font-medium text-slate-100">
+                  Orchestrate your 3 accounts, multi-horizon tasks, watch fitness &amp; 3D cinema studio in one quiet space
+                </p>
+                <p className="mt-1 text-xs leading-relaxed text-slate-400">
+                  Sign in with Google whenever you are ready to sync private Firestore data or link your accounts.
                 </p>
               </div>
               <div className="flex flex-col items-start gap-2 sm:items-end">
@@ -2054,7 +2288,7 @@ export default function App() {
                     href={standaloneUrl}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 text-xs font-medium text-sky-400 hover:underline"
+                    className="inline-flex items-center gap-1 text-xs font-medium text-[#d8a84e] hover:underline"
                   >
                     Open in Browser to Sign In <ExternalLink className="h-3 w-3" />
                   </a>
@@ -2065,81 +2299,100 @@ export default function App() {
 
           {/* TAB 1: COMMAND CENTER */}
           {activeTab === 'command' && (
-            <div className="space-y-6">
-              <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="space-y-7">
+              {/* Editorial Masthead */}
+              <header className="flex flex-wrap items-end justify-between gap-5 border-b border-white/[0.08] pb-6">
                 <div>
-                  <h2 className="text-2xl font-bold tracking-tight text-white">Command Center</h2>
-                  <p className="text-sm text-slate-400">
-                    Real-time snapshot across your schedule, reminders, recovery, and goals.
+                  <p className="text-xs font-medium tracking-wide text-slate-400">
+                    {formattedToday}
+                  </p>
+                  <h1 className="atelier-display-title mt-1">
+                    {timeGreeting}
+                    {user?.displayName ? `, ${user.displayName.split(' ')[0]}` : ''}
+                  </h1>
+                  <p className="mt-1.5 max-w-xl text-sm text-slate-400">
+                    Your live briefing across 3 Google Workspace accounts, Nothing Watch readiness, personal activities, and 3D Cinema Studio.
                   </p>
                 </div>
-                <div className="flex flex-wrap items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2.5">
                   <button
                     type="button"
                     onClick={() => setActiveTab('studio')}
-                    className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-amber-500/40 bg-amber-500/15 px-4 py-2.5 text-sm font-semibold text-amber-200 transition hover:bg-amber-500/25"
+                    className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-white/[0.12] bg-white/[0.03] px-4 py-2.5 text-sm font-medium text-slate-100 transition hover:bg-white/[0.08]"
                   >
-                    <Clapperboard className="h-4 w-4" aria-hidden="true" />
-                    <span>Video Studio</span>
+                    <Clapperboard className="h-4 w-4 text-[#d8a84e]" aria-hidden="true" />
+                    <span>Cinema Studio</span>
                   </button>
                   <button
                     type="button"
                     onClick={() => setActiveTab('assistant')}
-                    className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-sky-500/40 bg-sky-500/15 px-4 py-2.5 text-sm font-semibold text-sky-200 transition hover:bg-sky-500/25"
+                    className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-white/[0.12] bg-white/[0.03] px-4 py-2.5 text-sm font-medium text-slate-100 transition hover:bg-white/[0.08]"
                   >
-                    <Bot className="h-4 w-4" aria-hidden="true" />
-                    <span>Open AI Assistant</span>
+                    <Bot className="h-4 w-4 text-slate-300" aria-hidden="true" />
+                    <span>AI Assistant</span>
                   </button>
                   <button
                     type="button"
                     onClick={handleGenerateCoachingPlan}
                     disabled={generatingPlan}
-                    className="inline-flex cursor-pointer items-center gap-2 rounded-xl bg-gradient-to-r from-sky-500 to-indigo-600 px-4 py-2.5 text-sm font-semibold text-white shadow-lg shadow-sky-500/20 transition hover:brightness-110 disabled:opacity-60"
+                    className="inline-flex cursor-pointer items-center gap-2 rounded-xl bg-[#d8a84e] px-4 py-2.5 text-sm font-semibold text-[#0a0a0c] transition hover:bg-[#e5bc6c] disabled:opacity-60"
                   >
                     <Sparkles className="h-4 w-4" aria-hidden="true" />
-                    <span>{generatingPlan ? 'Building Plan...' : 'Generate Coaching Plan'}</span>
+                    <span>{generatingPlan ? 'Building Plan...' : 'Generate Daily Plan'}</span>
                   </button>
                 </div>
-              </div>
+              </header>
 
-              {/* KPI Grid */}
-              <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
-                <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4">
-                  <p className="text-xs font-medium text-slate-400">Synced Accounts</p>
-                  <p className="mt-2 text-2xl font-bold text-white">{accounts.length} / 3</p>
-                  <p className="mt-1 text-xs text-slate-400">
+              {/* Unified Hairline KPI Ribbon */}
+              <div className="atelier-surface grid grid-cols-2 divide-y divide-white/[0.07] rounded-2xl lg:grid-cols-4 lg:divide-x lg:divide-y-0">
+                <div className="p-5">
+                  <p className="text-[11px] font-medium uppercase tracking-[0.1em] text-slate-400">
+                    Synced Accounts
+                  </p>
+                  <p className="atelier-kpi-value mt-2">{accounts.length} / 3</p>
+                  <p className="mt-1.5 text-xs text-slate-400">
                     {highPriorityEmails.length} priority email(s)
                   </p>
                 </div>
-                <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4">
-                  <p className="text-xs font-medium text-slate-400">Upcoming Schedule</p>
-                  <p className="mt-2 text-2xl font-bold text-white">{upcomingEvents.length}</p>
+                <div className="p-5">
+                  <p className="text-[11px] font-medium uppercase tracking-[0.1em] text-slate-400">
+                    Schedule Load
+                  </p>
+                  <p className="atelier-kpi-value mt-2">{upcomingEvents.length}</p>
                   <p
-                    className={`mt-1 text-xs font-medium ${
+                    className={`mt-1.5 text-xs font-medium ${
                       conflicts.length > 0 ? 'text-rose-400' : 'text-emerald-400'
                     }`}
                   >
                     {conflicts.length > 0
                       ? `${conflicts.length} conflict(s) detected`
-                      : 'No overlaps'}
+                      : 'Clear calendar'}
                   </p>
                 </div>
-                <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4">
-                  <p className="text-xs font-medium text-slate-400">Readiness Score</p>
-                  <p className="mt-2 text-2xl font-bold text-white">
-                    {coachingPlan?.readinessScore ?? liveReadiness ?? '—'}
-                    {(coachingPlan?.readinessScore ?? liveReadiness) !== null ? '/100' : ''}
+                <div className="p-5">
+                  <p className="text-[11px] font-medium uppercase tracking-[0.1em] text-slate-400">
+                    Body Readiness
                   </p>
-                  <p className="mt-1 text-xs text-slate-400">
+                  <p className="atelier-kpi-value mt-2">
+                    {coachingPlan?.readinessScore ?? liveReadiness ?? '—'}
+                    {(coachingPlan?.readinessScore ?? liveReadiness) !== null ? (
+                      <span className="text-sm font-normal text-slate-400"> /100</span>
+                    ) : (
+                      ''
+                    )}
+                  </p>
+                  <p className="mt-1.5 text-xs text-slate-400">
                     {latestHealth
                       ? `${latestHealth.sleepHours}h sleep • ${latestHealth.restingHeartRate} bpm`
-                      : 'Log health metrics'}
+                      : 'Sync watch or log sleep'}
                   </p>
                 </div>
-                <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4">
-                  <p className="text-xs font-medium text-slate-400">Active Focus</p>
-                  <p className="mt-2 text-2xl font-bold text-white">{openReminders.length}</p>
-                  <p className="mt-1 text-xs text-slate-400">
+                <div className="p-5">
+                  <p className="text-[11px] font-medium uppercase tracking-[0.1em] text-slate-400">
+                    Active Focus
+                  </p>
+                  <p className="atelier-kpi-value mt-2">{openReminders.length}</p>
+                  <p className="mt-1.5 text-xs text-slate-400">
                     open task(s) • {activeGoals.length} goal(s)
                   </p>
                 </div>
@@ -2961,11 +3214,16 @@ export default function App() {
             />
           )}
 
-          {/* TAB 9: YOUTUBE VIDEO STUDIO */}
+          {/* TAB 9: 3D CINEMA STUDIO */}
           {activeTab === 'studio' && (
             <VideoStudioHub
               onFetchStoryboard={handleFetchVideoStoryboard}
               onGenerateNativeAiVideo={handleGenerateNativeAiVideo}
+              onFetchFilmBlueprint={handleFetchFilmBlueprint}
+              onSynthesizeFilmTts={handleSynthesizeFilmTts}
+              onComposeFilmScore={handleComposeFilmScore}
+              onEvaluateVideoQuality={handleEvaluateVideoQuality}
+              onRunQualityEnhanceLoop={handleRunQualityEnhanceLoop}
               onCopyWithFeedback={copyWithFeedback}
               copiedKey={copiedKey}
               onNotify={(msg, isError) => {
@@ -2981,10 +3239,10 @@ export default function App() {
         </div>
       </main>
 
-      {/* Mobile Bottom Navigation Bar (Phone / PWA Thumb-Zone Ergonomics) */}
+      {/* Mobile Bottom Navigation Bar (Obsidian Atelier Thumb-Zone Ergonomics) */}
       <nav
         aria-label="Mobile quick navigation"
-        className="mobile-bottom-nav fixed inset-x-0 bottom-0 z-30 border-t border-slate-800/90 bg-slate-950/95 backdrop-blur md:hidden"
+        className="mobile-bottom-nav fixed inset-x-0 bottom-0 z-30 md:hidden"
       >
         <div className="mx-auto grid max-w-lg grid-cols-5 gap-1 pt-1.5">
           {MOBILE_BOTTOM_TABS.map((tabId) => {
@@ -2997,11 +3255,7 @@ export default function App() {
                 type="button"
                 onClick={() => setActiveTab(tabId)}
                 aria-current={active ? 'page' : undefined}
-                className={`flex cursor-pointer flex-col items-center justify-center gap-0.5 rounded-xl px-1 py-1.5 text-[11px] font-medium transition ${
-                  active
-                    ? 'bg-sky-500/15 font-semibold text-sky-200 ring-1 ring-sky-400/40'
-                    : 'text-slate-400 hover:text-slate-100'
-                }`}
+                className="mobile-bottom-tab flex cursor-pointer flex-col items-center justify-center gap-0.5 rounded-lg px-1 py-1.5 text-[11px] font-medium transition"
               >
                 <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
                 <span>{navItem.shortLabel}</span>
