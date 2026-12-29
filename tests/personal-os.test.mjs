@@ -1,0 +1,395 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import net from 'node:net';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(__dirname, '..');
+
+const EXPECTED_MCP_TOOLS = [
+  'get_personal_os_status',
+  'get_daily_briefing',
+  'check_schedule_conflicts',
+  'find_free_slots',
+  'get_fitness_readiness',
+  'get_health_connect_contract',
+  'validate_skill_markdown',
+  'get_automation_contract',
+];
+
+function getFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+async function startServerProcess(envOverrides = {}) {
+  const port = await getFreePort();
+  const child = spawn(process.execPath, [path.join(ROOT, 'server.js')], {
+    cwd: ROOT,
+    env: {
+      ...process.env,
+      PORT: String(port),
+      ...envOverrides,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const deadline = Date.now() + 8000;
+  let lastError = null;
+
+  while (Date.now() < deadline) {
+    if (child.exitCode !== null) {
+      throw new Error(`server.js exited prematurely with code ${child.exitCode}`);
+    }
+    try {
+      const resp = await fetch(`${baseUrl}/api/health`);
+      if (resp.ok) {
+        return {
+          baseUrl,
+          stop: () =>
+            new Promise((resolve) => {
+              if (child.exitCode !== null) return resolve();
+              child.once('exit', () => resolve());
+              child.kill('SIGTERM');
+              setTimeout(() => {
+                if (child.exitCode === null) child.kill('SIGKILL');
+                resolve();
+              }, 2000).unref();
+            }),
+        };
+      }
+    } catch (err) {
+      lastError = err;
+    }
+    await new Promise((r) => setTimeout(r, 120));
+  }
+  child.kill('SIGKILL');
+  throw new Error(`Timed out waiting for server.js: ${lastError}`);
+}
+
+test('HTTP server: health, contracts, fail-closed auth, webhook handshakes, and 8-tool /mcp parity', async () => {
+  const healthSecret = 'unit-test-health-secret-32chars!!';
+  const automationSecret = 'unit-test-auto-secret-32chars!!';
+  const srv = await startServerProcess({
+    HEALTH_WEBHOOK_BEARER_SECRET: healthSecret,
+    PERSONAL_OS_WEBHOOK_SECRET: automationSecret,
+  });
+
+  try {
+    // 1. Health endpoint
+    const healthRes = await fetch(`${srv.baseUrl}/api/health`);
+    assert.equal(healthRes.status, 200);
+    const health = await healthRes.json();
+    assert.equal(health.status, 'ok');
+    assert.equal(health.healthSignatureVerifier, 'tink_ecdsa_p256');
+    assert.equal(health.webhookConfigured, true);
+
+    // 2. Google Health API v4 contract & deprecation notice
+    const contractRes = await fetch(`${srv.baseUrl}/api/integrations/health-connect/contract`);
+    assert.equal(contractRes.status, 200);
+    const contract = await contractRes.json();
+    assert.equal(contract.signatureVerificationImplemented, true);
+    assert.equal(contract.tinkAlgorithm, 'ECDSA_P256_SHA256_DER');
+    assert.match(contract.deprecationNotice, /Google Fit.*deprecated/i);
+
+    // 3. Health webhook fail-closed & handshake
+    const unauthHealth = await fetch(`${srv.baseUrl}/api/integrations/health-connect/webhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type: 'verification' }),
+    });
+    assert.equal(unauthHealth.status, 401);
+
+    const handshakeHealth = await fetch(`${srv.baseUrl}/api/integrations/health-connect/webhook`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${healthSecret}`,
+      },
+      body: JSON.stringify({ type: 'verification' }),
+    });
+    assert.equal(handshakeHealth.status, 200);
+    assert.deepEqual(await handshakeHealth.json(), { status: 'verified' });
+
+    const missingSigHealth = await fetch(`${srv.baseUrl}/api/integrations/health-connect/webhook`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${healthSecret}`,
+      },
+      body: JSON.stringify([{ data: { dataType: 'steps', operation: 'UPSERT', intervals: [] } }]),
+    });
+    assert.equal(missingSigHealth.status, 401);
+
+    const badSigHealth = await fetch(`${srv.baseUrl}/api/integrations/health-connect/webhook`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${healthSecret}`,
+        'GOOGLE-HEALTH-API-SIGNATURE': Buffer.from('invalid-short-sig').toString('base64'),
+      },
+      body: JSON.stringify([{ data: { dataType: 'steps', operation: 'UPSERT', intervals: [] } }]),
+    });
+    assert.equal(badSigHealth.status, 401);
+
+    // 4. Universal Automation webhook fail-closed, handshake & accepted event
+    const unauthAuto = await fetch(`${srv.baseUrl}/api/integrations/events/webhook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Blocked event' }),
+    });
+    assert.equal(unauthAuto.status, 401);
+
+    const handshakeAuto = await fetch(`${srv.baseUrl}/api/integrations/events/webhook`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${automationSecret}`,
+      },
+      body: JSON.stringify({ type: 'verification', source: 'ci_test' }),
+    });
+    assert.equal(handshakeAuto.status, 200);
+    assert.deepEqual(await handshakeAuto.json(), { status: 'verified' });
+
+    const liveAuto = await fetch(`${srv.baseUrl}/api/integrations/events/webhook`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${automationSecret}`,
+      },
+      body: JSON.stringify({
+        source: 'apps_script_gmail',
+        eventType: 'email_alert',
+        title: 'VIP client reply needed',
+        priority: 'high',
+        accountSlot: 2,
+      }),
+    });
+    assert.equal(liveAuto.status, 200);
+    const liveAutoJson = await liveAuto.json();
+    assert.equal(liveAutoJson.status, 'accepted');
+    assert.equal(liveAutoJson.event.accountSlot, 2);
+
+    // 5. Protected Firebase endpoints reject unauthenticated calls
+    for (const protectedPath of [
+      '/api/assistant/run',
+      '/api/integrations/health-connect/verify-selftest',
+      '/api/integrations/events/simulate',
+    ]) {
+      const r = await fetch(`${srv.baseUrl}${protectedPath}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      assert.equal(r.status, 401, `${protectedPath} must reject missing Bearer Firebase token`);
+    }
+
+    // 6. Hosted Streamable HTTP /mcp tool list + tool calls
+    const listRes = await fetch(`${srv.baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+    });
+    assert.equal(listRes.status, 200);
+    const listJson = await listRes.json();
+    const httpToolNames = listJson.result.tools.map((t) => t.name);
+    assert.deepEqual(httpToolNames, EXPECTED_MCP_TOOLS);
+
+    const conflictCall = await fetch(`${srv.baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: {
+          name: 'check_schedule_conflicts',
+          arguments: {
+            events: [
+              {
+                title: 'Standup',
+                accountLabel: 'Work',
+                startIso: '2026-12-29T09:00:00Z',
+                endIso: '2026-12-29T10:00:00Z',
+              },
+              {
+                title: 'Dentist',
+                accountLabel: 'Personal',
+                startIso: '2026-12-29T09:30:00Z',
+                endIso: '2026-12-29T10:30:00Z',
+              },
+            ],
+          },
+        },
+      }),
+    });
+    const conflictData = JSON.parse((await conflictCall.json()).result.content[0].text);
+    assert.equal(conflictData.conflictCount, 1);
+
+    const freeCall = await fetch(`${srv.baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: {
+          name: 'find_free_slots',
+          arguments: {
+            rangeStartIso: '2026-12-29T08:00:00Z',
+            rangeEndIso: '2026-12-29T12:00:00Z',
+            minDurationMinutes: 45,
+            events: [
+              { startIso: '2026-12-29T09:00:00Z', endIso: '2026-12-29T10:00:00Z' },
+            ],
+          },
+        },
+      }),
+    });
+    const freeData = JSON.parse((await freeCall.json()).result.content[0].text);
+    assert.equal(freeData.freeSlots.length, 2);
+  } finally {
+    await srv.stop();
+  }
+});
+
+test('Local stdio MCP server maintains exact 8-tool parity with hosted /mcp', async () => {
+  const child = spawn(process.execPath, [path.join(ROOT, 'personal-os-plugin/mcp-server/index.mjs')], {
+    cwd: ROOT,
+    env: { ...process.env, PERSONAL_OS_API_URL: 'http://127.0.0.1:1' },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+
+  const responses = [];
+  let buffer = '';
+  child.stdout.on('data', (chunk) => {
+    buffer += chunk.toString('utf8');
+    let idx;
+    while ((idx = buffer.indexOf('\n')) !== -1) {
+      const line = buffer.slice(0, idx).trim();
+      buffer = buffer.slice(idx + 1);
+      if (line) responses.push(JSON.parse(line));
+    }
+  });
+
+  const requests = [
+    { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} },
+    { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} },
+    {
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: {
+        name: 'validate_skill_markdown',
+        arguments: {
+          markdown:
+            '---\nname: daily-briefing\ndescription: Cross-account briefing workflow\n---\n\n# Daily Briefing\nReview all three accounts, detect overlaps, and align to active goals.',
+        },
+      },
+    },
+    {
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'tools/call',
+      params: {
+        name: 'find_free_slots',
+        arguments: {
+          rangeStartIso: '2026-12-29T08:00:00Z',
+          rangeEndIso: '2026-12-29T12:00:00Z',
+          minDurationMinutes: 45,
+          events: [{ startIso: '2026-12-29T09:00:00Z', endIso: '2026-12-29T10:00:00Z' }],
+        },
+      },
+    },
+  ];
+  for (const r of requests) {
+    child.stdin.write(`${JSON.stringify(r)}\n`);
+  }
+  child.stdin.end();
+
+  await new Promise((resolve) => child.once('exit', resolve));
+  assert.equal(responses.length, 4);
+  assert.equal(responses[0].result.serverInfo.name, 'personal-os-mcp');
+  const stdioToolNames = responses[1].result.tools.map((t) => t.name);
+  assert.deepEqual(stdioToolNames, EXPECTED_MCP_TOOLS);
+  const validationPayload = JSON.parse(responses[2].result.content[0].text);
+  assert.equal(validationPayload.valid, true);
+  assert.equal(validationPayload.name, 'daily-briefing');
+  const stdioFreePayload = JSON.parse(responses[3].result.content[0].text);
+  assert.equal(stdioFreePayload.freeSlots.length, 2);
+});
+
+test('Tink ECDSA P-256 wire envelope signs valid raw payload and rejects tampered bytes', () => {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const rawPayload = JSON.stringify([{ data: { version: '1', dataType: 'steps', operation: 'UPSERT' } }]);
+  const derSig = crypto.sign('sha256', Buffer.from(rawPayload, 'utf8'), privateKey);
+
+  // Build Tink wire envelope: [0x01][4-byte uint32BE keyId][DER ECDSA signature]
+  const keyId = 0x12345678;
+  const header = Buffer.alloc(5);
+  header[0] = 0x01;
+  header.writeUInt32BE(keyId, 1);
+  const wireSigB64 = Buffer.concat([header, derSig]).toString('base64');
+
+  const decoded = Buffer.from(wireSigB64, 'base64');
+  assert.equal(decoded[0], 0x01);
+  assert.equal(decoded.readUInt32BE(1), keyId);
+  const extractedDer = decoded.subarray(5);
+
+  assert.equal(crypto.verify('sha256', Buffer.from(rawPayload, 'utf8'), publicKey, extractedDer), true);
+  assert.equal(
+    crypto.verify('sha256', Buffer.from(`${rawPayload} `, 'utf8'), publicKey, extractedDer),
+    false,
+    '1-byte whitespace tamper must fail cryptographic verification'
+  );
+});
+
+test('Antigravity plugin bundle, skills, rules budget, and secret hygiene', () => {
+  // Plugin manifest
+  const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'personal-os-plugin/plugin.json'), 'utf8'));
+  assert.equal(manifest.name, 'personal-os');
+  assert.match(manifest.homepage, /^https:\/\//);
+
+  // Hosted MCP config
+  const mcpConfig = JSON.parse(fs.readFileSync(path.join(ROOT, 'personal-os-plugin/mcp_config.json'), 'utf8'));
+  assert.match(mcpConfig.mcpServers['personal-os'].url, /^https:\/\/.+\/mcp$/);
+
+  // Consolidated rules/AGENTS.md under 24,000-byte per-file Antigravity cap
+  const agentsRulePath = path.join(ROOT, 'personal-os-plugin/rules/AGENTS.md');
+  assert.equal(fs.existsSync(agentsRulePath), true);
+  const agentsRuleBytes = fs.statSync(agentsRulePath).size;
+  assert.ok(agentsRuleBytes > 200 && agentsRuleBytes < 24_000, `AGENTS.md size=${agentsRuleBytes}B`);
+
+  // Both SKILL.md files have valid YAML frontmatter
+  for (const rel of [
+    'personal-os-plugin/skills/personal-os/SKILL.md',
+    '.agents/skills/personal-os-orchestrator/SKILL.md',
+  ]) {
+    const content = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+    assert.match(content, /^---\r?\n[\s\S]*name:\s*[a-z0-9-]+[\s\S]*description:[\s\S]*\r?\n---/);
+  }
+
+  // .env.example contains zero real secrets or Google API keys
+  const envExample = fs.readFileSync(path.join(ROOT, '.env.example'), 'utf8');
+  assert.doesNotMatch(envExample, /AIza[0-9A-Za-z_-]{20,}/);
+  assert.doesNotMatch(envExample, /GOCSPX-[0-9A-Za-z_-]+/);
+  assert.match(envExample, /PERSONAL_OS_WEBHOOK_SECRET/);
+
+  // Firestore rules enforce deny-by-default and ownerId
+  const rulesText = fs.readFileSync(path.join(ROOT, 'firestore.rules'), 'utf8');
+  assert.match(rulesText, /match \/\{document=\*\*\}\s*\{[\s\S]*allow read, write: if false;/);
+  assert.match(rulesText, /ownerId/);
+});

@@ -1,0 +1,1820 @@
+import express from 'express';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import admin from 'firebase-admin';
+import { getFirestore as getAdminFirestore } from 'firebase-admin/firestore';
+import { GoogleGenAI } from '@google/genai';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PUBLIC_BASE_URL = 'https://my-personal-os.cloud.run';
+const HEALTH_PUBLIC_KEYSET_URL =
+  'https://www.gstatic.com/googlehealthapi/webhooks/webhooks_public_keyset.json';
+
+const configPath = path.join(__dirname, 'firebase-applet-config.json');
+let firebaseConfig = {
+  projectId: process.env.GOOGLE_CLOUD_PROJECT || '',
+  firestoreDatabaseId: 'personal-os-db',
+};
+if (fs.existsSync(configPath)) {
+  try {
+    firebaseConfig = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+  } catch (err) {
+    console.warn('Could not parse firebase-applet-config.json:', err.message);
+  }
+}
+
+if (!admin.apps.length) {
+  admin.initializeApp(
+    firebaseConfig.projectId ? { projectId: firebaseConfig.projectId } : undefined
+  );
+}
+
+const adminDb = firebaseConfig.firestoreDatabaseId
+  ? getAdminFirestore(admin.app(), firebaseConfig.firestoreDatabaseId)
+  : getAdminFirestore();
+
+const geminiClient = process.env.GEMINI_API_KEY
+  ? new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY })
+  : null;
+
+const app = express();
+
+// Capture rawBody on webhook route for future Tink/ECDSA P-256 signature verification
+app.use(
+  express.json({
+    limit: '1mb',
+    verify: (req, _res, buf) => {
+      if (req.originalUrl && req.originalUrl.startsWith('/api/integrations/health-connect/webhook')) {
+        req.rawBody = buf.toString('utf8');
+      }
+    },
+  })
+);
+
+function timingSafeEquals(a, b) {
+  const bufA = Buffer.from(String(a || ''));
+  const bufB = Buffer.from(String(b || ''));
+  if (bufA.length !== bufB.length || bufA.length === 0) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+async function requireFirebaseAuth(req, res, next) {
+  const authHeader = req.headers.authorization || '';
+  if (!authHeader.startsWith('Bearer ')) {
+    return res.status(401).json({ error: 'Missing Bearer Firebase ID token' });
+  }
+  const idToken = authHeader.slice('Bearer '.length).trim();
+  if (!idToken) {
+    return res.status(401).json({ error: 'Empty Firebase ID token' });
+  }
+  try {
+    req.user = await admin.auth().verifyIdToken(idToken);
+    next();
+  } catch (err) {
+    return res.status(401).json({ error: 'Invalid or expired Firebase ID token', detail: err.message });
+  }
+}
+
+// =============================================================================
+// SHARED DOMAIN HELPERS (reused by REST endpoints AND hosted /mcp endpoint)
+// =============================================================================
+
+function detectConflicts(events = []) {
+  const normalized = events
+    .map((e) => ({
+      ...e,
+      startMs: Date.parse(e.startIso),
+      endMs: Date.parse(e.endIso),
+    }))
+    .filter((e) => Number.isFinite(e.startMs) && Number.isFinite(e.endMs) && e.endMs > e.startMs)
+    .sort((a, b) => a.startMs - b.startMs);
+
+  const conflicts = [];
+  for (let i = 0; i < normalized.length; i++) {
+    for (let j = i + 1; j < normalized.length; j++) {
+      const a = normalized[i];
+      const b = normalized[j];
+      if (b.startMs >= a.endMs) break;
+      conflicts.push({
+        eventA: `${a.accountLabel}: ${a.title}`,
+        eventB: `${b.accountLabel}: ${b.title}`,
+        overlapStart: new Date(Math.max(a.startMs, b.startMs)).toISOString(),
+        overlapEnd: new Date(Math.min(a.endMs, b.endMs)).toISOString(),
+      });
+    }
+  }
+  return conflicts;
+}
+
+function buildDeterministicCoachingPlan(body = {}) {
+  const upcomingEvents = Math.max(0, Number(body.upcomingEventsCount) || 0);
+  const conflictCount = Math.max(0, Number(body.conflictCount) || 0);
+  const highPriorityEmails = Math.max(0, Number(body.highPriorityEmailsCount) || 0);
+  const openReminders = Math.max(0, Number(body.openRemindersCount) || 0);
+  const activeGoals = Array.isArray(body.activeGoals) ? body.activeGoals.slice(0, 5) : [];
+  const health = body.latestHealth || null;
+
+  const sleepHours = health ? Math.min(14, Math.max(0, Number(health.sleepHours) || 0)) : 7.0;
+  const rhr = health ? Math.min(140, Math.max(35, Number(health.restingHeartRate) || 62)) : 62;
+  const energy = health ? Math.min(5, Math.max(1, Number(health.energyLevel) || 3)) : 3;
+  const steps = health ? Math.max(0, Number(health.steps) || 0) : 0;
+
+  let readiness = 50;
+  readiness += (sleepHours - 6.5) * 14;
+  readiness += (65 - rhr) * 1.1;
+  readiness += (energy - 3) * 8;
+  readiness -= Math.max(0, upcomingEvents - 4) * 3;
+  readiness -= conflictCount * 6;
+  const readinessScore = Math.round(Math.max(20, Math.min(98, readiness)));
+
+  const readinessBand =
+    readinessScore >= 75 ? 'peak' : readinessScore >= 52 ? 'steady' : 'recover';
+  const calendarLoad =
+    upcomingEvents >= 6 || conflictCount > 0 ? 'heavy' : upcomingEvents >= 3 ? 'moderate' : 'light';
+
+  let workoutRecommendation;
+  if (readinessBand === 'peak' && calendarLoad !== 'heavy') {
+    workoutRecommendation = {
+      title: 'Progressive Strength + Short Intervals',
+      intensity: 'High (RPE 7–8)',
+      durationMinutes: 50,
+      reason: `Strong recovery (${sleepHours.toFixed(1)}h sleep, ${rhr} bpm RHR) and manageable schedule (${upcomingEvents} events).`,
+    };
+  } else if (readinessBand === 'steady') {
+    workoutRecommendation = {
+      title: 'Zone 2 Aerobic Base + Mobility',
+      intensity: 'Moderate (RPE 5–6)',
+      durationMinutes: calendarLoad === 'heavy' ? 30 : 40,
+      reason: `Steady readiness (${readinessScore}/100) paired with ${calendarLoad} calendar load. Protect energy while keeping momentum.`,
+    };
+  } else {
+    workoutRecommendation = {
+      title: 'Recovery Walk + Breathwork & Stretching',
+      intensity: 'Low (RPE 2–3)',
+      durationMinutes: 25,
+      reason: `Recovery signal (${sleepHours.toFixed(1)}h sleep, ${rhr} bpm RHR, ${conflictCount} conflict(s)). Lower cortisol today so tomorrow hits harder.`,
+    };
+  }
+
+  const focusBlocks = [
+    {
+      window: 'Block 1 (Morning, 60–90 min)',
+      focus: activeGoals[0]?.title
+        ? `Deep work on "${activeGoals[0].title}"`
+        : 'Highest-leverage goal milestone',
+      why: 'Protect peak cognitive hours before opening multi-account inboxes.',
+    },
+    {
+      window: 'Block 2 (Midday, 30 min)',
+      focus: `Triage ${highPriorityEmails} high-priority email(s) & ${openReminders} reminder(s)`,
+      why:
+        conflictCount > 0
+          ? `Resolve ${conflictCount} cross-account calendar conflict(s) first.`
+          : 'Batch communication across all 3 accounts in one focused sweep.',
+    },
+    {
+      window: 'Block 3 (Late Afternoon)',
+      focus: `${workoutRecommendation.title} (${workoutRecommendation.durationMinutes} min)`,
+      why:
+        steps < 5000
+          ? `Current step count (${steps}) is below midpoint—anchor an active transition off work.`
+          : 'Lock in daily movement consistency and transition into evening recovery.',
+    },
+  ];
+
+  const goalAlignmentActions =
+    activeGoals.length > 0
+      ? activeGoals.map((g) => {
+          const next = g.nextAction ? ` → Next: ${g.nextAction}` : '';
+          return `[${g.domain}] ${g.title} (${g.progress}%)${next}`;
+        })
+      : ['Add 1 Career goal and 1 Fitness goal so your daily plan aligns every block to your future.'];
+
+  return {
+    generatedAt: new Date().toISOString(),
+    coachMode: 'deterministic',
+    readinessScore,
+    readinessBand,
+    calendarLoad,
+    workoutRecommendation,
+    focusBlocks,
+    goalAlignmentActions,
+    coachSummary:
+      readinessBand === 'peak'
+        ? 'Green light day: attack your hardest goal block early and train with intent.'
+        : readinessBand === 'steady'
+          ? 'Build consistency today: protect one uninterrupted deep-work block and stay aerobic.'
+          : 'Protect your bandwidth today: resolve schedule friction, keep training restorative, and aim for 7.5h+ sleep tonight.',
+  };
+}
+
+const COACHING_PLAN_SCHEMA = {
+  type: 'object',
+  properties: {
+    readinessScore: { type: 'number' },
+    readinessBand: { type: 'string', enum: ['peak', 'steady', 'recover'] },
+    calendarLoad: { type: 'string', enum: ['light', 'moderate', 'heavy'] },
+    workoutRecommendation: {
+      type: 'object',
+      properties: {
+        title: { type: 'string' },
+        intensity: { type: 'string' },
+        durationMinutes: { type: 'number' },
+        reason: { type: 'string' },
+      },
+      required: ['title', 'intensity', 'durationMinutes', 'reason'],
+    },
+    focusBlocks: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          window: { type: 'string' },
+          focus: { type: 'string' },
+          why: { type: 'string' },
+        },
+        required: ['window', 'focus', 'why'],
+      },
+    },
+    goalAlignmentActions: {
+      type: 'array',
+      items: { type: 'string' },
+    },
+    coachSummary: { type: 'string' },
+  },
+  required: [
+    'readinessScore',
+    'readinessBand',
+    'calendarLoad',
+    'workoutRecommendation',
+    'focusBlocks',
+    'goalAlignmentActions',
+    'coachSummary',
+  ],
+};
+
+async function generateGeminiCoachingPlan(body, baseline) {
+  if (!geminiClient) return baseline;
+  const prompt = [
+    'You are an executive productivity orchestrator and evidence-based personal fitness coach.',
+    'Generate a concise, practical daily plan using the structured schema.',
+    'Keep readinessScore between 20 and 98 and align workout intensity strictly with sleep, resting HR, and calendar load.',
+    '',
+    'User context JSON:',
+    JSON.stringify({
+      upcomingEventsCount: Number(body.upcomingEventsCount) || 0,
+      conflictCount: Number(body.conflictCount) || 0,
+      highPriorityEmailsCount: Number(body.highPriorityEmailsCount) || 0,
+      openRemindersCount: Number(body.openRemindersCount) || 0,
+      latestHealth: body.latestHealth || null,
+      activeGoals: Array.isArray(body.activeGoals) ? body.activeGoals.slice(0, 5) : [],
+      baselineReadinessHint: baseline.readinessScore,
+    }),
+  ].join('\n');
+
+  const interaction = await geminiClient.interactions.create({
+    model: 'gemini-helium',
+    input: prompt,
+    response_format: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema: COACHING_PLAN_SCHEMA,
+    },
+  });
+
+  if (!interaction.output_text) return baseline;
+  const parsed = JSON.parse(interaction.output_text);
+  return {
+    generatedAt: new Date().toISOString(),
+    coachMode: 'gemini',
+    readinessScore: Math.round(Math.max(20, Math.min(98, Number(parsed.readinessScore) || baseline.readinessScore))),
+    readinessBand: ['peak', 'steady', 'recover'].includes(parsed.readinessBand)
+      ? parsed.readinessBand
+      : baseline.readinessBand,
+    calendarLoad: ['light', 'moderate', 'heavy'].includes(parsed.calendarLoad)
+      ? parsed.calendarLoad
+      : baseline.calendarLoad,
+    workoutRecommendation: parsed.workoutRecommendation || baseline.workoutRecommendation,
+    focusBlocks: Array.isArray(parsed.focusBlocks) && parsed.focusBlocks.length > 0
+      ? parsed.focusBlocks.slice(0, 4)
+      : baseline.focusBlocks,
+    goalAlignmentActions: Array.isArray(parsed.goalAlignmentActions) && parsed.goalAlignmentActions.length > 0
+      ? parsed.goalAlignmentActions.slice(0, 6)
+      : baseline.goalAlignmentActions,
+    coachSummary: String(parsed.coachSummary || baseline.coachSummary),
+  };
+}
+
+// =============================================================================
+// GOOGLE HEALTH API v4 TINK ECDSA P-256 SIGNATURE VERIFIER
+// Spec: https://developers.google.com/health/notifications#signature-verification
+// =============================================================================
+
+let cachedHealthKeyset = null;
+let cachedHealthKeysetFetchedAt = 0;
+const KEYSET_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+
+function readProtobufVarint(buf, offset) {
+  let result = 0;
+  let shift = 0;
+  let pos = offset;
+  while (pos < buf.length && shift <= 35) {
+    const byte = buf[pos++];
+    result |= (byte & 0x7f) << shift;
+    if ((byte & 0x80) === 0) return { value: result >>> 0, nextOffset: pos };
+    shift += 7;
+  }
+  throw new Error('Malformed protobuf varint in Tink EcdsaPublicKey');
+}
+
+function parseEcdsaPublicKeyProto(buf) {
+  let offset = 0;
+  let x = null;
+  let y = null;
+  while (offset < buf.length) {
+    const { value: tag, nextOffset } = readProtobufVarint(buf, offset);
+    offset = nextOffset;
+    const fieldNumber = tag >>> 3;
+    const wireType = tag & 0x07;
+    if (wireType === 0) {
+      offset = readProtobufVarint(buf, offset).nextOffset;
+    } else if (wireType === 1) {
+      offset += 8;
+    } else if (wireType === 2) {
+      const { value: len, nextOffset: dataStart } = readProtobufVarint(buf, offset);
+      const slice = buf.subarray(dataStart, dataStart + len);
+      if (fieldNumber === 3) x = slice;
+      if (fieldNumber === 4) y = slice;
+      offset = dataStart + len;
+    } else if (wireType === 5) {
+      offset += 4;
+    } else {
+      throw new Error(`Unsupported protobuf wire type ${wireType}`);
+    }
+  }
+  if (!x || !y) throw new Error('Missing x/y ECDSA coordinates in Tink key');
+  return { x, y };
+}
+
+function normalizeCoord32Base64Url(coordBuf) {
+  let start = 0;
+  while (coordBuf.length - start > 32 && coordBuf[start] === 0x00) {
+    start += 1;
+  }
+  const trimmed = coordBuf.subarray(start);
+  if (trimmed.length > 32) {
+    throw new Error('ECDSA P-256 coordinate exceeds 32 bytes');
+  }
+  const padded = Buffer.alloc(32, 0);
+  trimmed.copy(padded, 32 - trimmed.length);
+  return padded.toString('base64url');
+}
+
+function verifyTinkEcdsaSignatureAgainstKeyset(rawBodyUtf8, signatureBase64, keyset) {
+  const sigBuf = Buffer.from(String(signatureBase64 || '').trim(), 'base64');
+  if (sigBuf.length < 6) {
+    return { verified: false, reason: 'Signature shorter than 5-byte Tink prefix + DER payload' };
+  }
+  const versionPrefix = sigBuf[0];
+  if (versionPrefix !== 0x01) {
+    return { verified: false, reason: `Unexpected Tink prefix byte 0x${versionPrefix.toString(16)}` };
+  }
+  const keyId = sigBuf.readUInt32BE(1);
+  const derSignature = sigBuf.subarray(5);
+  const keys = Array.isArray(keyset?.key) ? keyset.key : [];
+  const entry = keys.find((k) => Number(k.keyId) === keyId && k.status === 'ENABLED');
+  if (!entry || !entry.keyData?.value) {
+    return { verified: false, keyId, keyNotFound: true, reason: `Key ID ${keyId} not found in active keyset` };
+  }
+
+  const keyProtoBuf = Buffer.from(entry.keyData.value, 'base64');
+  const { x, y } = parseEcdsaPublicKeyProto(keyProtoBuf);
+  const publicKey = crypto.createPublicKey({
+    key: {
+      kty: 'EC',
+      crv: 'P-256',
+      x: normalizeCoord32Base64Url(x),
+      y: normalizeCoord32Base64Url(y),
+    },
+    format: 'jwk',
+  });
+
+  const ok = crypto.verify(
+    'sha256',
+    Buffer.from(rawBodyUtf8, 'utf8'),
+    publicKey,
+    derSignature
+  );
+  return {
+    verified: ok,
+    keyId,
+    reason: ok ? 'Verified Tink ECDSA P-256 SHA-256 signature' : 'Cryptographic signature mismatch',
+  };
+}
+
+async function fetchGoogleHealthPublicKeyset(forceRefresh = false) {
+  const now = Date.now();
+  if (!forceRefresh && cachedHealthKeyset && now - cachedHealthKeysetFetchedAt < KEYSET_CACHE_TTL_MS) {
+    return cachedHealthKeyset;
+  }
+  const resp = await fetch(HEALTH_PUBLIC_KEYSET_URL, {
+    headers: { Accept: 'application/json' },
+    signal: AbortSignal.timeout(5000),
+  });
+  if (!resp.ok) {
+    throw new Error(`Failed to fetch Google Health public keyset (HTTP ${resp.status})`);
+  }
+  const data = await resp.json();
+  cachedHealthKeyset = data;
+  cachedHealthKeysetFetchedAt = now;
+  return data;
+}
+
+async function verifyGoogleHealthWebhookSignature(rawBodyUtf8, signatureBase64) {
+  try {
+    let keyset = await fetchGoogleHealthPublicKeyset(false);
+    let check = verifyTinkEcdsaSignatureAgainstKeyset(rawBodyUtf8, signatureBase64, keyset);
+    // Support automatic 30-day key rotation: retry once with fresh keyset if keyId wasn't cached
+    if (!check.verified && check.keyNotFound) {
+      keyset = await fetchGoogleHealthPublicKeyset(true);
+      check = verifyTinkEcdsaSignatureAgainstKeyset(rawBodyUtf8, signatureBase64, keyset);
+    }
+    return check;
+  } catch (err) {
+    return {
+      verified: false,
+      reason: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+/**
+ * Self-contained cryptographic test proving our Tink protobuf parser + ECDSA P-256 verifier
+ * accepts a valid signed notification and rejects a tampered payload.
+ */
+function runTinkSignatureSelfTest() {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const jwk = publicKey.export({ format: 'jwk' });
+  const xBuf = Buffer.from(jwk.x, 'base64url');
+  const yBuf = Buffer.from(jwk.y, 'base64url');
+  // Encode minimal EcdsaPublicKey protobuf: tag 3 (0x1a) = x, tag 4 (0x22) = y
+  const protoBuf = Buffer.concat([
+    Buffer.from([0x1a, xBuf.length]),
+    xBuf,
+    Buffer.from([0x22, yBuf.length]),
+    yBuf,
+  ]);
+  const testKeyId = 123456789;
+  const mockKeyset = {
+    primaryKeyId: testKeyId,
+    key: [
+      {
+        keyId: testKeyId,
+        status: 'ENABLED',
+        keyData: {
+          typeUrl: 'type.googleapis.com/google.crypto.tink.EcdsaPublicKey',
+          value: protoBuf.toString('base64'),
+        },
+      },
+    ],
+  };
+
+  const sampleRaw = JSON.stringify([{ data: { version: '1', operation: 'UPSERT', dataType: 'steps' } }]);
+  const derSig = crypto.sign('sha256', Buffer.from(sampleRaw, 'utf8'), privateKey);
+  const prefix = Buffer.alloc(5);
+  prefix[0] = 0x01;
+  prefix.writeUInt32BE(testKeyId, 1);
+  const tinkHeader = Buffer.concat([prefix, derSig]).toString('base64');
+
+  const validCheck = verifyTinkEcdsaSignatureAgainstKeyset(sampleRaw, tinkHeader, mockKeyset);
+  const tamperedCheck = verifyTinkEcdsaSignatureAgainstKeyset(
+    sampleRaw.replace('steps', 'sleep'),
+    tinkHeader,
+    mockKeyset
+  );
+
+  return {
+    passed: validCheck.verified === true && tamperedCheck.verified === false,
+    algorithm: 'Tink ECDSA P-256 (SHA-256 DER)',
+    validPayloadAccepted: validCheck.verified,
+    tamperedPayloadRejected: tamperedCheck.verified === false,
+    keyId: testKeyId,
+  };
+}
+
+function getHealthConnectContract() {
+  return {
+    pipeline: [
+      'Nothing Smartwatch / CMF Watch',
+      'Nothing X App (enable Health Connect sync)',
+      'Android Health Connect (on-device hub)',
+      'Google Health Mobile App (background sync ~15 min / foreground / manual refresh)',
+      'Google Health API v4 Cloud Datastore (health.googleapis.com/v4)',
+      'Signed Webhook (Tink ECDSA P-256) -> Personal OS Backend -> Health Logs',
+    ],
+    deprecationNotice:
+      'Google Fit APIs are deprecated. Use Android Health Connect for on-device wearable sync and the Google Health API v4 for cloud access and webhooks.',
+    webhookEndpoint: `${PUBLIC_BASE_URL}/api/integrations/health-connect/webhook`,
+    verificationHandshake:
+      'Responds 200 OK to authorized POST {"type":"verification"} and 401 Unauthorized without valid Authorization header.',
+    signatureHeader: 'GOOGLE-HEALTH-API-SIGNATURE',
+    signatureVerificationImplemented: true,
+    tinkAlgorithm: 'ECDSA_P256_SHA256_DER',
+    publicKeysetUrl: HEALTH_PUBLIC_KEYSET_URL,
+    webhookAuthConfigured: Boolean(process.env.HEALTH_WEBHOOK_BEARER_SECRET),
+    geminiCoachActive: Boolean(geminiClient),
+    recommendedDataTypes: [
+      'steps',
+      'active-zone-minutes',
+      'resting-heart-rate',
+      'sleep',
+      'exercise',
+      'calories-burned',
+    ],
+    syncCadence: 'Every ~15 minutes in background via WorkManager, plus on app open or manual Today-tab refresh.',
+    sampleWebhookPayload: [
+      {
+        data: {
+          version: '1',
+          clientProvidedSubscriptionName: 'personal-os-steps',
+          healthUserId: 'demo-health-user',
+          operation: 'UPSERT',
+          dataType: 'steps',
+          intervals: [
+            {
+              physicalTimeInterval: {
+                startTime: new Date(Date.now() - 30 * 60_000).toISOString(),
+                endTime: new Date().toISOString(),
+              },
+            },
+          ],
+        },
+      },
+    ],
+    docs: [
+      { title: 'Google Health API Overview', url: 'https://developers.google.com/health' },
+      { title: 'Sync with Local Datastores', url: 'https://developers.google.com/health/data-management/sync/local-datastores' },
+      { title: 'Google Health Webhooks', url: 'https://developers.google.com/health/webhooks' },
+      { title: 'Webhook Signature Verification', url: 'https://developers.google.com/health/notifications' },
+      { title: 'Android Health Connect', url: 'https://developer.android.com/health-and-fitness/health-connect' },
+    ],
+  };
+}
+
+// In-memory recent webhook event ring buffer (non-sensitive event metadata only, for observability)
+const recentWebhookEvents = [];
+function recordWebhookEvent(entry) {
+  recentWebhookEvents.unshift({
+    receivedAt: new Date().toISOString(),
+    ...entry,
+  });
+  if (recentWebhookEvents.length > 10) recentWebhookEvents.pop();
+}
+
+// =============================================================================
+// REST API ROUTES
+// =============================================================================
+
+app.get('/api/health', (_req, res) => {
+  res.json({
+    status: 'ok',
+    timestamp: new Date().toISOString(),
+    coachMode: geminiClient ? 'gemini' : 'deterministic',
+    mcpEndpoint: `${PUBLIC_BASE_URL}/mcp`,
+    webhookConfigured: Boolean(process.env.HEALTH_WEBHOOK_BEARER_SECRET),
+    healthSignatureVerifier: 'tink_ecdsa_p256',
+  });
+});
+
+app.get('/api/integrations/health-connect/contract', (_req, res) => {
+  res.json(getHealthConnectContract());
+});
+
+app.post('/api/integrations/health-connect/verify-selftest', requireFirebaseAuth, (_req, res) => {
+  const result = runTinkSignatureSelfTest();
+  return res.status(result.passed ? 200 : 500).json(result);
+});
+
+/**
+ * Official Google Health API v4 Webhook Receiver.
+ *
+ * Implements the mandatory two-step endpoint verification handshake documented at
+ * https://developers.google.com/health/webhooks:
+ *   - Authorized POST {"type":"verification"} -> 200 OK
+ *   - Unauthorized POST {"type":"verification"} -> 401 Unauthorized
+ *
+ * Verifies Tink ECDSA P-256 GOOGLE-HEALTH-API-SIGNATURE against Google's rotating public keyset
+ * whenever present (or always when HEALTH_WEBHOOK_REQUIRE_SIGNATURE=true).
+ * Reference: https://developers.google.com/health/notifications
+ */
+app.post('/api/integrations/health-connect/webhook', async (req, res) => {
+  const expectedSecret = process.env.HEALTH_WEBHOOK_BEARER_SECRET || '';
+  const authHeader = req.headers.authorization || '';
+  const expectedAuth = expectedSecret
+    ? expectedSecret.startsWith('Bearer ') || expectedSecret.startsWith('Basic ')
+      ? expectedSecret
+      : `Bearer ${expectedSecret}`
+    : '';
+
+  // Fail closed: unauthorized or unconfigured secret always returns 401 (satisfies Step 2 of Google's handshake)
+  const isAuthorized = Boolean(expectedAuth && timingSafeEquals(authHeader, expectedAuth));
+  if (!isAuthorized) {
+    return res.status(401).json({
+      error: expectedAuth
+        ? 'Unauthorized webhook request'
+        : 'Webhook secret not configured on server (HEALTH_WEBHOOK_BEARER_SECRET)',
+    });
+  }
+
+  // Step 1 of Google's endpoint verification handshake
+  if (req.body && !Array.isArray(req.body) && req.body.type === 'verification') {
+    recordWebhookEvent({
+      kind: 'verification',
+      operation: 'HANDSHAKE_OK',
+      dataType: 'system',
+    });
+    return res.status(200).json({ status: 'verified' });
+  }
+
+  // Real Google Health API v4 deliveries arrive as a JSON array of 1..99 notifications
+  if (!Array.isArray(req.body)) {
+    return res.status(400).json({
+      error: 'Expected a JSON array of Google Health API v4 notification objects',
+    });
+  }
+
+  const sigHeader = req.headers['google-health-api-signature'];
+  const signaturePresent = Boolean(sigHeader);
+  const requireSignature = process.env.HEALTH_WEBHOOK_REQUIRE_SIGNATURE !== 'false';
+  let signatureVerified = false;
+  let signatureReason = 'No GOOGLE-HEALTH-API-SIGNATURE header supplied';
+
+  if (signaturePresent) {
+    const rawBody = typeof req.rawBody === 'string' ? req.rawBody : JSON.stringify(req.body);
+    const sigCheck = await verifyGoogleHealthWebhookSignature(rawBody, String(sigHeader));
+    signatureVerified = sigCheck.verified;
+    signatureReason = sigCheck.reason;
+    if (!sigCheck.verified) {
+      recordWebhookEvent({
+        kind: 'rejected_signature',
+        operation: 'SIG_INVALID',
+        dataType: 'security',
+        signaturePresent: true,
+        signatureVerified: false,
+      });
+      return res.status(401).json({
+        error: 'Invalid GOOGLE-HEALTH-API-SIGNATURE',
+        reason: sigCheck.reason,
+      });
+    }
+  } else if (requireSignature) {
+    return res.status(401).json({
+      error: 'Missing required GOOGLE-HEALTH-API-SIGNATURE header',
+    });
+  }
+
+  const accepted = [];
+
+  for (const item of req.body.slice(0, 99)) {
+    const data = item?.data;
+    if (!data || !data.dataType || !data.operation) continue;
+    const summary = {
+      kind: 'notification',
+      operation: String(data.operation).slice(0, 20),
+      dataType: String(data.dataType).slice(0, 64),
+      intervalCount: Array.isArray(data.intervals) ? data.intervals.length : 0,
+      signaturePresent,
+      signatureVerified,
+    };
+    recordWebhookEvent(summary);
+    accepted.push(summary);
+  }
+
+  // Respond 200 promptly so the webhook service marks delivery successful.
+  // Follow-up pulls from health.googleapis.com/v4 reconcile full records asynchronously.
+  return res.status(200).json({
+    status: 'accepted',
+    processedCount: accepted.length,
+    signaturePresent,
+    signatureVerified,
+    signatureReason,
+    publicKeysetUrl: HEALTH_PUBLIC_KEYSET_URL,
+  });
+});
+
+/**
+ * Authenticated Phase 3 Pipeline Simulator.
+ * Lets the user test Nothing Smartwatch -> Health Connect -> Google Health v4 -> Personal OS
+ * end-to-end safely using their Firebase ID token (zero secret exposure).
+ */
+app.post('/api/integrations/health-connect/simulate', requireFirebaseAuth, async (req, res) => {
+  const uid = req.user.uid;
+  const today = new Date().toISOString().slice(0, 10);
+  const nowIso = new Date().toISOString();
+
+  const metrics = {
+    ownerId: uid,
+    date: today,
+    steps: Math.max(0, Math.min(200000, Math.round(Number(req.body?.steps) || 9640))),
+    activeMinutes: Math.max(0, Math.min(1440, Math.round(Number(req.body?.activeMinutes) || 52))),
+    restingHeartRate: Math.max(30, Math.min(220, Math.round(Number(req.body?.restingHeartRate) || 57))),
+    sleepHours: Math.max(0, Math.min(24, Number(req.body?.sleepHours) || 7.6)),
+    workoutType: String(req.body?.workoutType || 'Nothing Watch — Zone 2 Run').slice(0, 80),
+    workoutMinutes: Math.max(0, Math.min(1440, Math.round(Number(req.body?.workoutMinutes) || 38))),
+    energyLevel: Math.max(1, Math.min(5, Math.round(Number(req.body?.energyLevel) || 4))),
+    source: 'nothing_watch_health_connect',
+    notes: 'Simulated Health Connect -> Google Health API v4 webhook sync.',
+    updatedAt: nowIso,
+  };
+
+  const simulatedNotification = [
+    {
+      data: {
+        version: '1',
+        clientProvidedSubscriptionName: 'personal-os-nothing-watch',
+        healthUserId: `sim-${uid.slice(0, 8)}`,
+        operation: 'UPSERT',
+        dataType: 'steps',
+        intervals: [
+          {
+            physicalTimeInterval: {
+              startTime: new Date(Date.now() - 15 * 60_000).toISOString(),
+              endTime: nowIso,
+            },
+          },
+        ],
+      },
+    },
+  ];
+
+  recordWebhookEvent({
+    kind: 'simulated',
+    operation: 'UPSERT',
+    dataType: 'steps+sleep+hr',
+    intervalCount: 1,
+    signaturePresent: false,
+  });
+
+  // Try persisting server-side via Admin SDK; gracefully report preview if Starter Tier restricts Admin IAM writes.
+  let persistedVia = 'client_preview';
+  let persistenceNote =
+    'Server returned the validated Health Connect payload. Saved to your browser dashboard preview.';
+  try {
+    await adminDb.collection('healthLogs').doc(`${uid}_${today}`).set(metrics);
+    persistedVia = 'admin_sdk';
+    persistenceNote = 'Persisted directly into Firestore healthLogs via the backend Admin SDK.';
+  } catch (err) {
+    persistenceNote = `Backend Admin write skipped (${err.code || 'IAM restricted on current tier'}). Your browser will display the validated webhook payload.`;
+  }
+
+  return res.status(200).json({
+    status: 'simulated',
+    persistedVia,
+    persistenceNote,
+    healthLog: metrics,
+    webhookArrayPayload: simulatedNotification,
+  });
+});
+
+app.get('/api/integrations/health-connect/events', requireFirebaseAuth, (_req, res) => {
+  res.json({ events: recentWebhookEvents });
+});
+
+app.post('/api/coach/plan', requireFirebaseAuth, async (req, res) => {
+  const baseline = buildDeterministicCoachingPlan(req.body || {});
+  if (!geminiClient) {
+    return res.json(baseline);
+  }
+  try {
+    const aiPlan = await generateGeminiCoachingPlan(req.body || {}, baseline);
+    return res.json(aiPlan);
+  } catch (err) {
+    console.warn('Gemini coaching fallback triggered:', err.message);
+    return res.json({
+      ...baseline,
+      fallbackReason: 'AI coach temporarily unavailable; used deterministic sports-science model.',
+    });
+  }
+});
+
+/**
+ * SSRF-safe GitHub / Gist SKILL.md fetcher for importing existing skills by URL.
+ * Strictly allowlists https://raw.githubusercontent.com and https://gist.githubusercontent.com
+ * (auto-rewriting standard github.com/<owner>/<repo>/blob/<ref>/<path> links).
+ */
+function resolveAllowedSkillUrl(rawInput) {
+  let parsed;
+  try {
+    parsed = new URL(String(rawInput || '').trim());
+  } catch {
+    throw new Error('Enter a valid HTTPS URL.');
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new Error('Only HTTPS URLs are allowed.');
+  }
+  if (parsed.username || parsed.password || parsed.port) {
+    throw new Error('Credentials and custom ports are not allowed in import URLs.');
+  }
+
+  let target = parsed;
+  if (parsed.hostname === 'github.com') {
+    const parts = parsed.pathname.split('/').filter(Boolean);
+    // Expected: /<owner>/<repo>/blob/<ref>/<path...>
+    if (parts.length >= 5 && parts[2] === 'blob') {
+      const [owner, repo, , ref, ...rest] = parts;
+      target = new URL(
+        `https://raw.githubusercontent.com/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/${encodeURIComponent(ref)}/${rest.map((seg) => encodeURIComponent(seg)).join('/')}`
+      );
+    } else {
+      throw new Error(
+        'For github.com links, pass a file link like https://github.com/owner/repo/blob/main/skills/my-skill/SKILL.md'
+      );
+    }
+  }
+
+  const ALLOWED_HOSTS = new Set(['raw.githubusercontent.com', 'gist.githubusercontent.com']);
+  if (!ALLOWED_HOSTS.has(target.hostname)) {
+    throw new Error(
+      'URL import currently supports public GitHub file links (github.com/.../blob/...), raw.githubusercontent.com, and gist.githubusercontent.com. For other sources, copy-paste the Markdown or upload the file.'
+    );
+  }
+  return target.toString();
+}
+
+app.post('/api/skills/fetch-url', requireFirebaseAuth, async (req, res) => {
+  let resolvedUrl;
+  try {
+    resolvedUrl = resolveAllowedSkillUrl(req.body?.url);
+  } catch (err) {
+    return res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+  }
+
+  try {
+    const response = await fetch(resolvedUrl, {
+      method: 'GET',
+      redirect: 'error',
+      headers: { Accept: 'text/plain, text/markdown;q=0.9' },
+      signal: AbortSignal.timeout(6000),
+    });
+    if (!response.ok) {
+      return res.status(502).json({
+        error: `GitHub returned HTTP ${response.status}. Confirm the file is public and the path is correct.`,
+      });
+    }
+    const contentLength = Number(response.headers.get('content-length') || 0);
+    if (contentLength > 64 * 1024) {
+      return res.status(413).json({ error: 'Remote skill file exceeds 64 KB limit.' });
+    }
+    const text = await response.text();
+    if (Buffer.byteLength(text, 'utf8') > 64 * 1024) {
+      return res.status(413).json({ error: 'Remote skill file exceeds 64 KB limit.' });
+    }
+    return res.json({ content: text, resolvedUrl });
+  } catch (err) {
+    return res.status(502).json({
+      error: `Could not fetch remote skill (${err instanceof Error ? err.message : 'network error'}). Try Paste Markdown or File Upload instead.`,
+    });
+  }
+});
+
+function validateSkillMarkdownContent(markdown = '') {
+  const text = String(markdown || '').replace(/\r\n/g, '\n').trim();
+  const errors = [];
+  const warnings = [];
+  const fmMatch = text.match(/^---\n([\s\S]*?)\n---\s*\n?([\s\S]*)$/);
+  if (!fmMatch) {
+    errors.push('Missing YAML frontmatter block (--- ... ---) at top of SKILL.md.');
+    return { valid: false, errors, warnings, byteLength: Buffer.byteLength(text, 'utf8') };
+  }
+  const fm = fmMatch[1];
+  const body = fmMatch[2].trim();
+  const nameMatch = fm.match(/^name:\s*['"]?([a-z0-9][a-z0-9-]{0,63})['"]?\s*$/m);
+  const hasDesc = /^description:\s*\S+/m.test(fm);
+  if (!nameMatch) errors.push('Frontmatter must include lowercase hyphenated `name` (1-64 chars).');
+  if (!hasDesc) errors.push('Frontmatter must include `description` explaining when to activate the skill.');
+  if (body.length < 20) errors.push('Skill body instructions should be at least 20 characters.');
+  if (text.length > 16000) warnings.push('Consider moving bulky docs into references/ for progressive disclosure.');
+  return {
+    valid: errors.length === 0,
+    slug: nameMatch ? nameMatch[1] : null,
+    errors,
+    warnings,
+    byteLength: Buffer.byteLength(text, 'utf8'),
+  };
+}
+
+/**
+ * Shared interval-merge free-slot finder across multi-account Calendar/Meet events.
+ */
+function findFreeSlots(events = [], minDurationMinutes = 30, rangeStartIso, rangeEndIso) {
+  const minMs = Math.max(15, Number(minDurationMinutes) || 30) * 60_000;
+  const now = Date.now();
+  const startBound = rangeStartIso && Number.isFinite(Date.parse(rangeStartIso))
+    ? Date.parse(rangeStartIso)
+    : Math.ceil((now + 15 * 60_000) / (15 * 60_000)) * (15 * 60_000);
+  const endBound = rangeEndIso && Number.isFinite(Date.parse(rangeEndIso))
+    ? Date.parse(rangeEndIso)
+    : startBound + 12 * 60 * 60_000;
+
+  if (endBound <= startBound) return [];
+
+  const busy = (Array.isArray(events) ? events : [])
+    .map((e) => ({
+      start: Date.parse(e.startIso || e.eventTime || ''),
+      end: Date.parse(e.endIso || e.eventEndTime || ''),
+    }))
+    .filter((b) => Number.isFinite(b.start) && Number.isFinite(b.end) && b.end > b.start)
+    .sort((a, b) => a.start - b.start);
+
+  const merged = [];
+  for (const b of busy) {
+    const prev = merged[merged.length - 1];
+    if (prev && b.start <= prev.end) {
+      prev.end = Math.max(prev.end, b.end);
+    } else {
+      merged.push({ ...b });
+    }
+  }
+
+  const free = [];
+  let cursor = startBound;
+  for (const b of merged) {
+    if (b.end <= cursor) continue;
+    if (b.start >= endBound) break;
+    if (b.start - cursor >= minMs) {
+      free.push({
+        startIso: new Date(cursor).toISOString(),
+        endIso: new Date(Math.min(b.start, endBound)).toISOString(),
+        durationMinutes: Math.round((Math.min(b.start, endBound) - cursor) / 60_000),
+      });
+    }
+    cursor = Math.max(cursor, b.end);
+  }
+  if (endBound - cursor >= minMs) {
+    free.push({
+      startIso: new Date(cursor).toISOString(),
+      endIso: new Date(endBound).toISOString(),
+      durationMinutes: Math.round((endBound - cursor) / 60_000),
+    });
+  }
+  return free.slice(0, 6);
+}
+
+const ALLOWED_ACTION_KINDS = new Set([
+  'create_reminder',
+  'create_calendar_event',
+  'create_google_task',
+  'create_gmail_draft',
+]);
+
+function normalizeSlot(val, fallback = 1) {
+  const n = Number(val);
+  return n === 1 || n === 2 || n === 3 ? n : fallback;
+}
+
+function clampDurationEndIso(startIso, minutes) {
+  const startMs = Date.parse(startIso);
+  if (!Number.isFinite(startMs)) {
+    const fallbackStart = Math.ceil((Date.now() + 30 * 60_000) / (15 * 60_000)) * (15 * 60_000);
+    return {
+      startIso: new Date(fallbackStart).toISOString(),
+      endIso: new Date(fallbackStart + minutes * 60_000).toISOString(),
+    };
+  }
+  return {
+    startIso: new Date(startMs).toISOString(),
+    endIso: new Date(startMs + minutes * 60_000).toISOString(),
+  };
+}
+
+function sanitizeProposedActions(rawActions = []) {
+  if (!Array.isArray(rawActions)) return [];
+  const out = [];
+  for (const act of rawActions.slice(0, 5)) {
+    if (!act || typeof act !== 'object' || !ALLOWED_ACTION_KINDS.has(act.kind)) continue;
+    const p = act.payload && typeof act.payload === 'object' ? act.payload : {};
+    out.push({
+      id: String(act.id || `act_${crypto.randomUUID().slice(0, 8)}`).slice(0, 64),
+      kind: act.kind,
+      label: String(act.label || 'Suggested Action').slice(0, 140),
+      reason: String(act.reason || 'Generated by Personal OS Assistant.').slice(0, 260),
+      slot: act.kind === 'create_reminder' ? undefined : normalizeSlot(act.slot, 1),
+      payload: {
+        ...(p.title ? { title: String(p.title).slice(0, 240) } : {}),
+        ...(p.category ? { category: ['work', 'personal', 'health', 'goal'].includes(p.category) ? p.category : 'work' } : {}),
+        ...(p.priority ? { priority: ['high', 'medium', 'low'].includes(p.priority) ? p.priority : 'medium' } : {}),
+        ...(p.dueAt ? { dueAt: String(p.dueAt).slice(0, 40) } : {}),
+        ...(p.linkedGoalId ? { linkedGoalId: String(p.linkedGoalId).slice(0, 128) } : {}),
+        ...(p.notes ? { notes: String(p.notes).slice(0, 1000) } : {}),
+        ...(p.summary ? { summary: String(p.summary).slice(0, 240) } : {}),
+        ...(p.startIso ? { startIso: String(p.startIso).slice(0, 40) } : {}),
+        ...(p.endIso ? { endIso: String(p.endIso).slice(0, 40) } : {}),
+        ...(p.description ? { description: String(p.description).slice(0, 1000) } : {}),
+        ...(p.to ? { to: String(p.to).slice(0, 240) } : {}),
+        ...(p.subject ? { subject: String(p.subject).slice(0, 240) } : {}),
+        ...(p.body ? { body: String(p.body).slice(0, 3000) } : {}),
+      },
+    });
+  }
+  return out;
+}
+
+function buildDeterministicAssistantResponse({ prompt, activeSkill, context }) {
+  const lower = String(prompt || '').toLowerCase();
+  const accounts = Array.isArray(context?.accounts) ? context.accounts : [];
+  const emails = Array.isArray(context?.emails) ? context.emails : [];
+  const events = Array.isArray(context?.events) ? context.events : [];
+  const conflicts = Array.isArray(context?.conflicts) ? context.conflicts : [];
+  const freeWindows = Array.isArray(context?.freeWindows) ? context.freeWindows : [];
+  const reminders = Array.isArray(context?.reminders) ? context.reminders : [];
+  const goals = Array.isArray(context?.goals) ? context.goals : [];
+  const latestHealth = context?.latestHealth || null;
+
+  const plan = buildDeterministicCoachingPlan({
+    upcomingEventsCount: events.length,
+    conflictCount: conflicts.length,
+    highPriorityEmailsCount: emails.length,
+    openRemindersCount: reminders.length,
+    latestHealth,
+    activeGoals: goals,
+  });
+
+  const firstFree = freeWindows[0] || null;
+  const secondFree = freeWindows[1] || freeWindows[0] || null;
+  const topGoal = goals[0] || null;
+  const topEmail = emails[0] || null;
+  const firstConflict = conflicts[0] || null;
+  const primarySlot = normalizeSlot(accounts[0]?.slot, 1);
+
+  const skillBanner = activeSkill?.title
+    ? `Active Skill: ${activeSkill.title} (/${activeSkill.slug})\n\n`
+    : '';
+
+  const isConflictIntent = /(conflict|overlap|double|resched|calendar|meeting|free slot|schedule)/.test(lower);
+  const isEmailIntent = /(email|inbox|mail|triage|reply|draft|urgent)/.test(lower);
+  const isFitnessIntent = /(workout|fitness|health|watch|sleep|train|run|gym|readiness|coach|recovery)/.test(lower);
+  const isGoalIntent = /(goal|career|focus|deep work|milestone|roadmap|future)/.test(lower);
+  const isFullBriefing =
+    /(brief|day|morning|plan my|all|everything|orchestrat|summary|overview)/.test(lower) ||
+    (!isConflictIntent && !isEmailIntent && !isFitnessIntent && !isGoalIntent);
+
+  const lines = [];
+  const proposedActions = [];
+
+  if (isFullBriefing || isConflictIntent) {
+    if (conflicts.length > 0) {
+      lines.push(
+        `Schedule Conflicts (${conflicts.length} detected across your 3 accounts):`
+      );
+      for (const c of conflicts.slice(0, 3)) {
+        lines.push(`• ${c.eventA} overlaps with ${c.eventB}`);
+      }
+      if (firstConflict && firstFree) {
+        const rescheduleWindow = clampDurationEndIso(firstFree.startIso, 45);
+        proposedActions.push({
+          id: `act_resched_draft_${Date.now()}`,
+          kind: 'create_gmail_draft',
+          label: `Draft Reschedule Email for "${String(firstConflict.eventB).slice(0, 48)}"`,
+          reason: `Proposes moving the overlapping meeting to your conflict-free slot (${firstFree.timeRangeLabel}).`,
+          slot: normalizeSlot(firstConflict.slotB, primarySlot),
+          payload: {
+            to: '',
+            subject: `Quick reschedule request: ${String(firstConflict.eventB).slice(0, 80)}`,
+            body: `Hi,\n\nI have an overlapping commitment across my calendars during our current slot (${firstConflict.eventA}). Could we move this to ${firstFree.timeRangeLabel} instead?\n\nThanks!`,
+          },
+        });
+        proposedActions.push({
+          id: `act_hold_free_${Date.now() + 1}`,
+          kind: 'create_calendar_event',
+          label: `Hold Rescheduled Slot (${firstFree.timeRangeLabel})`,
+          reason: 'Reserves a clean 45-minute window with zero overlaps across Slots 1–3.',
+          slot: normalizeSlot(firstConflict.slotB, primarySlot),
+          payload: {
+            summary: `Rescheduled: ${String(firstConflict.eventB).slice(0, 90)}`,
+            startIso: rescheduleWindow.startIso,
+            endIso: rescheduleWindow.endIso,
+            description: 'Proposed by Personal OS Assistant to resolve a cross-account overlap.',
+          },
+        });
+      }
+    } else {
+      lines.push(
+        `Schedule Check: 0 cross-account conflicts across ${events.length} upcoming event(s).`
+      );
+      if (freeWindows.length > 0) {
+        lines.push(
+          `Next open windows across all 3 accounts: ${freeWindows
+            .slice(0, 3)
+            .map((w) => `${w.timeRangeLabel} (${w.durationMinutes}m)`)
+            .join(' • ')}.`
+        );
+      }
+    }
+  }
+
+  if (isFullBriefing || isEmailIntent) {
+    if (emails.length > 0) {
+      lines.push(
+        `\nPriority Inbox Triage (${emails.length} key email(s) across connected accounts):`
+      );
+      for (const m of emails.slice(0, 3)) {
+        lines.push(`• [Slot ${m.accountSlot} • ${m.accountLabel}] ${m.title} (${m.subtitle || 'Inbox'})`);
+      }
+      if (topEmail) {
+        proposedActions.push({
+          id: `act_email_task_${Date.now() + 2}`,
+          kind: 'create_google_task',
+          label: `Add Google Task (Slot ${topEmail.accountSlot}): Follow up on "${String(topEmail.title).slice(0, 44)}"`,
+          reason: `Turns your top priority email in ${topEmail.accountLabel} into a tracked Google Task.`,
+          slot: normalizeSlot(topEmail.accountSlot, primarySlot),
+          payload: {
+            title: `Follow up: ${String(topEmail.title).slice(0, 140)}`,
+            notes: `From ${topEmail.subtitle || topEmail.accountEmail} (triaged by Personal OS Assistant).`,
+          },
+        });
+        proposedActions.push({
+          id: `act_email_draft_${Date.now() + 3}`,
+          kind: 'create_gmail_draft',
+          label: `Save Safe Reply Draft (Slot ${topEmail.accountSlot})`,
+          reason: `Creates a Gmail draft only (never auto-sends) so you can review and send in ${topEmail.accountEmail}.`,
+          slot: normalizeSlot(topEmail.accountSlot, primarySlot),
+          payload: {
+            to: topEmail.senderEmail || '',
+            subject: `Re: ${String(topEmail.title).replace(/^re:\s*/i, '').slice(0, 120)}`,
+            body: `Hi,\n\nThanks for reaching out regarding "${topEmail.title}". I've reviewed this and will follow up with the next steps shortly.\n\nBest regards,`,
+          },
+        });
+      }
+    } else {
+      lines.push(
+        '\nInbox Triage: No high-priority unread emails currently cached. Sync your slots in 3-Account Hub to refresh.'
+      );
+    }
+  }
+
+  if (isFullBriefing || isGoalIntent) {
+    if (topGoal) {
+      lines.push(
+        `\nFuture Goal Anchor: "${topGoal.title}" (${topGoal.progress}% complete${topGoal.nextAction ? ` • Next: ${topGoal.nextAction}` : ''}).`
+      );
+      const goalWindow = clampDurationEndIso(
+        firstFree?.startIso || '',
+        Math.min(60, firstFree?.durationMinutes || 60)
+      );
+      proposedActions.push({
+        id: `act_goal_block_${Date.now() + 4}`,
+        kind: 'create_calendar_event',
+        label: `Book Deep-Work Block for "${String(topGoal.title).slice(0, 42)}"`,
+        reason: firstFree
+          ? `Locks in ${firstFree.timeRangeLabel} (conflict-free across all 3 calendars) for your #1 Future Goal.`
+          : 'Protects a 60-minute deep-work session for your #1 Future Goal.',
+        slot: primarySlot,
+        payload: {
+          summary: `Deep Work: ${String(topGoal.title).slice(0, 100)}`,
+          startIso: goalWindow.startIso,
+          endIso: goalWindow.endIso,
+          description: topGoal.nextAction
+            ? `Next concrete action: ${topGoal.nextAction}`
+            : 'Goal-aligned focus block scheduled by Personal OS Assistant.',
+        },
+      });
+      if (!isFullBriefing) {
+        proposedActions.push({
+          id: `act_goal_rem_${Date.now() + 5}`,
+          kind: 'create_reminder',
+          label: `Add Linked Goal Reminder: ${String(topGoal.nextAction || topGoal.title).slice(0, 48)}`,
+          reason: 'Saves a high-priority reminder linked directly to this Future Goal.',
+          payload: {
+            title: String(topGoal.nextAction || `Advance goal: ${topGoal.title}`).slice(0, 200),
+            category: 'goal',
+            priority: 'high',
+            linkedGoalId: topGoal.id || '',
+            dueAt: goalWindow.startIso,
+            notes: `Created by Personal OS Assistant${activeSkill?.slug ? ` using /${activeSkill.slug}` : ''}.`,
+          },
+        });
+      }
+    } else {
+      lines.push(
+        '\nFuture Goals: Add your top career or personal goal in Future Goals so I can anchor your daily focus blocks.'
+      );
+    }
+  }
+
+  if (isFullBriefing || isFitnessIntent) {
+    lines.push(
+      `\nFitness & Recovery Readiness: ${plan.readinessScore}/100 (${plan.readinessBand.toUpperCase()} • ${plan.calendarLoad} calendar load).`
+    );
+    lines.push(
+      `Recommended Session: ${plan.workoutRecommendation.title} — ${plan.workoutRecommendation.durationMinutes} min (${plan.workoutRecommendation.intensity}). ${plan.workoutRecommendation.reason}`
+    );
+    const workoutTarget = secondFree || firstFree;
+    const workoutDuration = Math.max(20, Math.min(60, plan.workoutRecommendation.durationMinutes || 40));
+    const workoutRange = clampDurationEndIso(workoutTarget?.startIso || '', workoutDuration);
+    proposedActions.push({
+      id: `act_workout_cal_${Date.now() + 6}`,
+      kind: 'create_calendar_event',
+      label: `Schedule ${workoutDuration}m ${plan.workoutRecommendation.title}`,
+      reason: workoutTarget
+        ? `Fits cleanly into ${workoutTarget.timeRangeLabel} with zero meeting overlaps across all 3 accounts.`
+        : 'Protects your recovery-matched training session on your calendar.',
+      slot: primarySlot,
+      payload: {
+        summary: `Fitness: ${plan.workoutRecommendation.title}`,
+        startIso: workoutRange.startIso,
+        endIso: workoutRange.endIso,
+        description: `${plan.workoutRecommendation.intensity} • ${plan.workoutRecommendation.reason}`,
+      },
+    });
+    if (isFitnessIntent && !isFullBriefing) {
+      proposedActions.push({
+        id: `act_workout_rem_${Date.now() + 7}`,
+        kind: 'create_reminder',
+        label: `Set Pre-Workout Prep Reminder (${workoutDuration}m session)`,
+        reason: 'Keeps your hydration and gear ready ahead of your scheduled training window.',
+        payload: {
+          title: `Workout: ${plan.workoutRecommendation.title} (${workoutDuration}m)`,
+          category: 'health',
+          priority: 'medium',
+          dueAt: workoutRange.startIso,
+          notes: plan.workoutRecommendation.reason,
+        },
+      });
+    }
+  }
+
+  if (activeSkill?.guardrails) {
+    lines.push(
+      `\nGuardrails Active: Every proposed write below waits for your explicit confirmation before touching Calendar, Tasks, Gmail Drafts, or Reminders.`
+    );
+  }
+
+  return {
+    generatedAt: new Date().toISOString(),
+    mode: 'orchestrator_engine',
+    activeSkillSlug: activeSkill?.slug || 'personal-os-orchestrator',
+    reply: `${skillBanner}${lines.join('\n').trim()}`,
+    proposedActions: sanitizeProposedActions(proposedActions).slice(0, 4),
+  };
+}
+
+const ASSISTANT_RESPONSE_SCHEMA = {
+  type: 'object',
+  properties: {
+    reply: { type: 'string' },
+    proposedActions: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          id: { type: 'string' },
+          kind: {
+            type: 'string',
+            enum: [
+              'create_reminder',
+              'create_calendar_event',
+              'create_google_task',
+              'create_gmail_draft',
+            ],
+          },
+          label: { type: 'string' },
+          reason: { type: 'string' },
+          slot: { type: 'number' },
+          payload: {
+            type: 'object',
+            properties: {
+              title: { type: 'string' },
+              category: { type: 'string' },
+              priority: { type: 'string' },
+              dueAt: { type: 'string' },
+              linkedGoalId: { type: 'string' },
+              notes: { type: 'string' },
+              summary: { type: 'string' },
+              startIso: { type: 'string' },
+              endIso: { type: 'string' },
+              description: { type: 'string' },
+              to: { type: 'string' },
+              subject: { type: 'string' },
+              body: { type: 'string' },
+            },
+          },
+        },
+        required: ['kind', 'label', 'reason', 'payload'],
+      },
+    },
+  },
+  required: ['reply', 'proposedActions'],
+};
+
+async function runGeminiAssistant({ prompt, activeSkill, context, history, fallback }) {
+  if (!geminiClient) return fallback;
+  const skillBlock = activeSkill
+    ? [
+        `Active Skill: ${activeSkill.title} (/${activeSkill.slug})`,
+        `Skill Trigger: ${activeSkill.description || ''}`,
+        `Skill Instructions:\n${String(activeSkill.instructions || '').slice(0, 4000)}`,
+        activeSkill.guardrails ? `Skill Guardrails:\n${String(activeSkill.guardrails).slice(0, 1200)}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n')
+    : 'Active Skill: Personal OS Orchestrator (default 3-account daily assistant).';
+
+  const systemPrompt = [
+    'You are the user’s Personal OS Assistant operating across 3 Google Workspace accounts (Slot 1 Personal, Slot 2 Work, Slot 3 Projects), reminders, fitness logs, and Future Goals.',
+    'Follow the Active Skill instructions and guardrails strictly.',
+    'Reply concisely and practically, referencing exact emails, meetings, conflicts, free windows, health readiness, and goals from the live context.',
+    'Propose up to 4 concrete executable actions in `proposedActions` (only from create_reminder, create_calendar_event, create_google_task, create_gmail_draft). Never propose sending emails directly—drafts only.',
+    '',
+    skillBlock,
+    '',
+    'Recent conversation:',
+    JSON.stringify((Array.isArray(history) ? history : []).slice(-6)),
+    '',
+    'Live Personal OS Context JSON:',
+    JSON.stringify(context || {}),
+    '',
+    `User Request: ${prompt}`,
+  ].join('\n');
+
+  const interaction = await geminiClient.interactions.create({
+    model: 'gemini-helium',
+    input: systemPrompt,
+    response_format: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema: ASSISTANT_RESPONSE_SCHEMA,
+    },
+  });
+
+  if (!interaction.output_text) return fallback;
+  const parsed = JSON.parse(interaction.output_text);
+  const actions = sanitizeProposedActions(parsed.proposedActions);
+  return {
+    generatedAt: new Date().toISOString(),
+    mode: 'gemini',
+    activeSkillSlug: activeSkill?.slug || 'personal-os-orchestrator',
+    reply: String(parsed.reply || fallback.reply).slice(0, 6000),
+    proposedActions: actions.length > 0 ? actions : fallback.proposedActions,
+  };
+}
+
+app.post('/api/assistant/run', requireFirebaseAuth, async (req, res) => {
+  const prompt = String(req.body?.prompt || '').trim();
+  if (!prompt || prompt.length > 2000) {
+    return res.status(400).json({ error: 'Prompt must be between 1 and 2,000 characters.' });
+  }
+  const activeSkill = req.body?.activeSkill || null;
+  const context = req.body?.context || {};
+  const history = Array.isArray(req.body?.history) ? req.body.history.slice(-6) : [];
+
+  const fallback = buildDeterministicAssistantResponse({ prompt, activeSkill, context });
+  if (!geminiClient) {
+    return res.json(fallback);
+  }
+  try {
+    const result = await runGeminiAssistant({ prompt, activeSkill, context, history, fallback });
+    return res.json(result);
+  } catch (err) {
+    console.warn('Gemini assistant fallback triggered:', err.message);
+    return res.json(fallback);
+  }
+});
+
+// =============================================================================
+// UNIVERSAL AUTOMATION WEBHOOK HUB (Workspace Studio, Apps Script, Devices)
+// =============================================================================
+
+const ALLOWED_AUTOMATION_TYPES = new Set([
+  'email_alert',
+  'meeting_prep',
+  'reminder_trigger',
+  'goal_checkin',
+  'device_signal',
+  'workspace_studio_flow',
+]);
+
+const recentAutomationEvents = [];
+function recordAutomationEvent(entry) {
+  recentAutomationEvents.unshift(entry);
+  if (recentAutomationEvents.length > 25) recentAutomationEvents.pop();
+}
+
+function getAutomationContract() {
+  return {
+    webhookEndpoint: `${PUBLIC_BASE_URL}/api/integrations/events/webhook`,
+    verificationHandshake:
+      'Authorized POST {"type":"verification"} returns 200 OK; unauthorized returns 401 Unauthorized.',
+    authHeader: 'Authorization: Bearer <PERSONAL_OS_WEBHOOK_SECRET>',
+    webhookSecretConfigured: Boolean(process.env.PERSONAL_OS_WEBHOOK_SECRET),
+    supportedEventTypes: Array.from(ALLOWED_AUTOMATION_TYPES),
+    supportedSources: [
+      'google_workspace_studio',
+      'apps_script_gmail',
+      'gemini_task',
+      'android_tasker_or_nothing_os',
+      'n8n_make_zapier',
+      'smart_home_iot',
+    ],
+    samplePayload: {
+      source: 'google_workspace_studio',
+      eventType: 'email_alert',
+      title: 'Urgent client deadline detected',
+      priority: 'high',
+      accountSlot: 2,
+      notes: 'Draft reply created by Workspace Studio flow for your review.',
+    },
+  };
+}
+
+function sanitizeIncomingAutomationEvent(body = {}, kind = 'live', ownerUid = null) {
+  const rawType = String(body.eventType || 'reminder_trigger').trim().toLowerCase();
+  const eventType = ALLOWED_AUTOMATION_TYPES.has(rawType) ? rawType : 'reminder_trigger';
+  const rawPriority = String(body.priority || 'medium').trim().toLowerCase();
+  const priority = ['high', 'medium', 'low'].includes(rawPriority) ? rawPriority : 'medium';
+  const slotNum = Number(body.accountSlot);
+  const accountSlot = slotNum === 1 || slotNum === 2 || slotNum === 3 ? slotNum : undefined;
+
+  return {
+    id: `evt_${crypto.randomUUID().slice(0, 10)}`,
+    receivedAt: new Date().toISOString(),
+    kind,
+    ownerUid,
+    source: String(body.source || 'external_webhook').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 64),
+    eventType,
+    title: String(body.title || 'External Automation Signal').trim().slice(0, 200),
+    priority,
+    ...(accountSlot ? { accountSlot } : {}),
+    notes: String(body.notes || '').trim().slice(0, 600),
+  };
+}
+
+app.get('/api/integrations/events/contract', (_req, res) => {
+  res.json(getAutomationContract());
+});
+
+app.post('/api/integrations/events/webhook', (req, res) => {
+  const expectedSecret = process.env.PERSONAL_OS_WEBHOOK_SECRET || '';
+  const authHeader = req.headers.authorization || '';
+  const expectedAuth = expectedSecret
+    ? expectedSecret.startsWith('Bearer ')
+      ? expectedSecret
+      : `Bearer ${expectedSecret}`
+    : '';
+
+  if (!expectedAuth || !timingSafeEquals(authHeader, expectedAuth)) {
+    return res.status(401).json({
+      error: expectedAuth
+        ? 'Unauthorized automation webhook request'
+        : 'Automation webhook secret not configured on server (PERSONAL_OS_WEBHOOK_SECRET)',
+    });
+  }
+
+  if (req.body && !Array.isArray(req.body) && req.body.type === 'verification') {
+    recordAutomationEvent({
+      id: `evt_${crypto.randomUUID().slice(0, 10)}`,
+      receivedAt: new Date().toISOString(),
+      kind: 'verification',
+      ownerUid: null,
+      source: String(req.body.source || 'webhook_verifier').slice(0, 64),
+      eventType: 'workspace_studio_flow',
+      title: 'Webhook Verification Handshake OK',
+      priority: 'low',
+      notes: 'Authorized verification handshake succeeded.',
+    });
+    return res.status(200).json({ status: 'verified' });
+  }
+
+  const event = sanitizeIncomingAutomationEvent(req.body || {}, 'live', null);
+  recordAutomationEvent(event);
+  return res.status(200).json({
+    status: 'accepted',
+    event: {
+      id: event.id,
+      receivedAt: event.receivedAt,
+      kind: event.kind,
+      source: event.source,
+      eventType: event.eventType,
+      title: event.title,
+      priority: event.priority,
+      accountSlot: event.accountSlot,
+      notes: event.notes,
+    },
+  });
+});
+
+app.post('/api/integrations/events/simulate', requireFirebaseAuth, (req, res) => {
+  const event = sanitizeIncomingAutomationEvent(req.body || {}, 'simulated', req.user.uid);
+  recordAutomationEvent(event);
+  return res.status(200).json({
+    status: 'simulated',
+    event: {
+      id: event.id,
+      receivedAt: event.receivedAt,
+      kind: event.kind,
+      source: event.source,
+      eventType: event.eventType,
+      title: event.title,
+      priority: event.priority,
+      accountSlot: event.accountSlot,
+      notes: event.notes,
+    },
+  });
+});
+
+app.get('/api/integrations/events/log', requireFirebaseAuth, (req, res) => {
+  const visible = recentAutomationEvents
+    .filter((e) => e.ownerUid === null || e.ownerUid === req.user.uid)
+    .slice(0, 15)
+    .map(({ ownerUid: _omit, ...rest }) => rest);
+  return res.json({ events: visible });
+});
+
+// =============================================================================
+// HOSTED STREAMABLE HTTP MCP SERVER (/mcp)
+// Connects Antigravity Mobile, Remote Agents & any MCP client over HTTPS
+// =============================================================================
+
+const MCP_TOOLS = [
+  {
+    name: 'get_personal_os_status',
+    description:
+      'Return live health, coaching mode (gemini vs deterministic), custom URL, and Health Connect webhook readiness for Personal OS.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'get_daily_briefing',
+    description:
+      'Summarize today across connected Workspace accounts, reminders, health metrics, and active goals.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        focusArea: { type: 'string', description: 'work, personal, fitness, or goals' },
+        eventsCount: { type: 'number' },
+        unreadEmailsCount: { type: 'number' },
+        openRemindersCount: { type: 'number' },
+      },
+    },
+  },
+  {
+    name: 'check_schedule_conflicts',
+    description: 'Detect overlapping Calendar or Meet events across Accounts 1, 2, and 3.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        events: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              title: { type: 'string' },
+              accountLabel: { type: 'string' },
+              startIso: { type: 'string' },
+              endIso: { type: 'string' },
+            },
+            required: ['title', 'accountLabel', 'startIso', 'endIso'],
+          },
+        },
+      },
+      required: ['events'],
+    },
+  },
+  {
+    name: 'find_free_slots',
+    description:
+      'Merge busy Calendar/Meet intervals across all 3 accounts and return conflict-free windows for deep work or workouts.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        events: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              startIso: { type: 'string' },
+              endIso: { type: 'string' },
+            },
+            required: ['startIso', 'endIso'],
+          },
+        },
+        minDurationMinutes: { type: 'number' },
+        rangeStartIso: { type: 'string' },
+        rangeEndIso: { type: 'string' },
+      },
+      required: ['events'],
+    },
+  },
+  {
+    name: 'get_fitness_readiness',
+    description:
+      'Calculate a daily readiness score (0-100) and workout recommendation from sleep, resting HR, energy, and meeting load.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sleepHours: { type: 'number' },
+        restingHeartRate: { type: 'number' },
+        energyLevel: { type: 'number' },
+        upcomingEventsCount: { type: 'number' },
+      },
+      required: ['sleepHours', 'restingHeartRate'],
+    },
+  },
+  {
+    name: 'get_health_connect_contract',
+    description:
+      'Return the official Nothing Smartwatch -> Android Health Connect -> Google Health API v4 webhook contract.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'validate_skill_markdown',
+    description:
+      'Validate portable SKILL.md YAML frontmatter (name, description) and progressive disclosure size guidelines.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        markdown: { type: 'string', description: 'Full SKILL.md Markdown text' },
+      },
+      required: ['markdown'],
+    },
+  },
+  {
+    name: 'get_automation_contract',
+    description:
+      'Return the Universal Automation Webhook schema for connecting Google Workspace Studio flows, Apps Script, Tasker, n8n, or future IoT devices to Personal OS.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+];
+
+async function executeMcpTool(name, args = {}) {
+  switch (name) {
+    case 'get_personal_os_status':
+      return {
+        service: 'personal-os',
+        url: PUBLIC_BASE_URL,
+        mcpEndpoint: `${PUBLIC_BASE_URL}/mcp`,
+        coachMode: geminiClient ? 'gemini' : 'deterministic',
+        healthWebhookConfigured: Boolean(process.env.HEALTH_WEBHOOK_BEARER_SECRET),
+        automationWebhookConfigured: Boolean(process.env.PERSONAL_OS_WEBHOOK_SECRET),
+        toolsCount: MCP_TOOLS.length,
+        timestamp: new Date().toISOString(),
+      };
+    case 'get_daily_briefing':
+      return {
+        focusArea: args.focusArea || 'all',
+        summary: {
+          eventsCount: Number(args.eventsCount) || 0,
+          unreadEmailsCount: Number(args.unreadEmailsCount) || 0,
+          openRemindersCount: Number(args.openRemindersCount) || 0,
+        },
+        recommendedFlow: [
+          '1. Check cross-account Calendar conflicts before accepting new meetings.',
+          '2. Anchor the first 60-90 min to your top active goal.',
+          '3. Batch high-priority email triage across all 3 accounts midday.',
+          '4. Match workout intensity to sleep, RHR, and meeting load.',
+        ],
+      };
+    case 'check_schedule_conflicts': {
+      const conflicts = detectConflicts(args.events || []);
+      return { conflictCount: conflicts.length, conflicts };
+    }
+    case 'find_free_slots': {
+      const freeSlots = findFreeSlots(
+        args.events || [],
+        args.minDurationMinutes || 30,
+        args.rangeStartIso,
+        args.rangeEndIso
+      );
+      return { count: freeSlots.length, freeSlots };
+    }
+    case 'get_fitness_readiness': {
+      const plan = buildDeterministicCoachingPlan({
+        upcomingEventsCount: args.upcomingEventsCount || 0,
+        latestHealth: {
+          sleepHours: args.sleepHours,
+          restingHeartRate: args.restingHeartRate,
+          energyLevel: args.energyLevel || 3,
+        },
+      });
+      return {
+        readinessScore: plan.readinessScore,
+        readinessBand: plan.readinessBand,
+        workoutRecommendation: plan.workoutRecommendation,
+        coachSummary: plan.coachSummary,
+      };
+    }
+    case 'get_health_connect_contract':
+      return getHealthConnectContract();
+    case 'validate_skill_markdown':
+      return validateSkillMarkdownContent(args.markdown);
+    case 'get_automation_contract':
+      return getAutomationContract();
+    default:
+      throw new Error(`Unknown MCP tool: ${name}`);
+  }
+}
+
+app.options('/mcp', (_req, res) => {
+  res.set({
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, Mcp-Session-Id',
+  });
+  res.status(204).end();
+});
+
+app.get('/mcp', (_req, res) => {
+  res.set('Access-Control-Allow-Origin', '*');
+  res.json({
+    name: 'personal-os-mcp',
+    version: '2.0.0',
+    transport: 'streamable-http',
+    protocolVersion: '2025-03-26',
+    endpoint: `${PUBLIC_BASE_URL}/mcp`,
+    tools: MCP_TOOLS.map((t) => t.name),
+  });
+});
+
+app.post('/mcp', async (req, res) => {
+  res.set({
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Expose-Headers': 'Mcp-Session-Id',
+  });
+
+  const payload = req.body;
+  if (!payload || typeof payload !== 'object') {
+    return res.status(400).json({
+      jsonrpc: '2.0',
+      id: null,
+      error: { code: -32700, message: 'Invalid JSON-RPC payload' },
+    });
+  }
+
+  const { id, method, params } = payload;
+  try {
+    if (method === 'initialize') {
+      const sessionId = req.headers['mcp-session-id'] || crypto.randomUUID();
+      res.set('Mcp-Session-Id', String(sessionId));
+      return res.json({
+        jsonrpc: '2.0',
+        id,
+        result: {
+          protocolVersion: '2025-03-26',
+          capabilities: { tools: {} },
+          serverInfo: { name: 'personal-os-mcp', version: '2.0.0' },
+        },
+      });
+    }
+    if (method === 'notifications/initialized') {
+      return res.status(202).end();
+    }
+    if (method === 'ping') {
+      return res.json({ jsonrpc: '2.0', id, result: {} });
+    }
+    if (method === 'tools/list') {
+      return res.json({ jsonrpc: '2.0', id, result: { tools: MCP_TOOLS } });
+    }
+    if (method === 'tools/call') {
+      const data = await executeMcpTool(params?.name, params?.arguments || {});
+      return res.json({
+        jsonrpc: '2.0',
+        id,
+        result: { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }] },
+      });
+    }
+    return res.json({
+      jsonrpc: '2.0',
+      id,
+      error: { code: -32601, message: `Method not found: ${method}` },
+    });
+  } catch (err) {
+    return res.json({
+      jsonrpc: '2.0',
+      id,
+      error: { code: -32000, message: err instanceof Error ? err.message : String(err) },
+    });
+  }
+});
+
+// Serve built static assets
+const distDir = path.join(__dirname, 'dist');
+app.use(express.static(distDir));
+
+// SPA fallback (Express 5 compatible regex catch-all; excludes /api and /mcp)
+app.get(/^(?!\/(?:api|mcp)(?:\/|$)).*/, (_req, res) => {
+  const indexPath = path.join(distDir, 'index.html');
+  if (fs.existsSync(indexPath)) {
+    res.sendFile(indexPath);
+  } else {
+    res.status(404).send('Build output missing. Run npm run build first.');
+  }
+});
+
+const PORT = Number(process.env.PORT) || 8080;
+const HOST = process.env.K_SERVICE ? '0.0.0.0' : '127.0.0.1';
+
+app.listen(PORT, HOST, () => {
+  console.log(`Personal OS listening on http://localhost:${PORT}`);
+});

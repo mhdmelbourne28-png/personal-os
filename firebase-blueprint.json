@@ -1,0 +1,178 @@
+{
+  "entities": {
+    "WorkspaceAccount": {
+      "title": "Workspace Account",
+      "description": "Metadata for one of the user's connected Google Workspace account slots (never stores OAuth tokens).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owner",
+          "maxLength": 128
+        },
+        "slot": {
+          "type": "number",
+          "description": "Account slot number (1, 2, or 3)"
+        },
+        "label": {
+          "type": "string",
+          "description": "Human-friendly label such as Personal, Work, or Projects",
+          "maxLength": 60
+        },
+        "email": {
+          "type": "string",
+          "description": "Connected Google email address",
+          "maxLength": 200
+        },
+        "lastSyncedAt": {
+          "type": "string",
+          "description": "ISO timestamp of last Workspace sync",
+          "maxLength": 64
+        },
+        "unreadCount": {
+          "type": "number",
+          "description": "Count of recent unread/fetched emails"
+        },
+        "upcomingEventsCount": {
+          "type": "number",
+          "description": "Count of upcoming calendar events"
+        },
+        "recentFilesCount": {
+          "type": "number",
+          "description": "Count of recent Drive files"
+        },
+        "updatedAt": {
+          "type": "string",
+          "description": "ISO timestamp of last update",
+          "maxLength": 64
+        }
+      },
+      "required": ["ownerId", "slot", "label", "email", "unreadCount", "upcomingEventsCount", "recentFilesCount", "updatedAt"]
+    },
+    "WorkspaceItem": {
+      "title": "Workspace Item",
+      "description": "Cached summary of an email, calendar event, Meet link, Drive file, or Google Task from one of the 3 connected accounts.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "accountSlot": { "type": "number" },
+        "accountLabel": { "type": "string", "maxLength": 60 },
+        "accountEmail": { "type": "string", "maxLength": 200 },
+        "kind": { "type": "string", "enum": ["email", "event", "meet", "drive", "task"] },
+        "externalId": { "type": "string", "maxLength": 256 },
+        "title": { "type": "string", "maxLength": 300 },
+        "subtitle": { "type": "string", "maxLength": 500 },
+        "url": { "type": "string", "maxLength": 1000 },
+        "meetLink": { "type": "string", "maxLength": 1000 },
+        "eventTime": { "type": "string", "maxLength": 64 },
+        "eventEndTime": { "type": "string", "maxLength": 64 },
+        "priority": { "type": "string", "enum": ["high", "medium", "low"] },
+        "status": { "type": "string", "enum": ["active", "done", "archived"] },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["ownerId", "accountSlot", "accountLabel", "accountEmail", "kind", "externalId", "title", "priority", "status", "updatedAt"]
+    },
+    "Reminder": {
+      "title": "Reminder",
+      "description": "Actionable reminder or scheduled task linked to a category and optional long-term goal.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 240 },
+        "category": { "type": "string", "enum": ["work", "personal", "health", "goal"] },
+        "dueAt": { "type": "string", "maxLength": 64 },
+        "priority": { "type": "string", "enum": ["high", "medium", "low"] },
+        "completed": { "type": "boolean" },
+        "linkedGoalId": { "type": "string", "maxLength": 128 },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["ownerId", "title", "category", "priority", "completed", "createdAt", "updatedAt"]
+    },
+    "Goal": {
+      "title": "Goal",
+      "description": "Long-term goal across career, fitness, learning, finance, or personal growth.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 240 },
+        "domain": { "type": "string", "enum": ["career", "fitness", "learning", "finance", "personal"] },
+        "targetDate": { "type": "string", "maxLength": 32 },
+        "progress": { "type": "number" },
+        "nextAction": { "type": "string", "maxLength": 300 },
+        "status": { "type": "string", "enum": ["active", "completed", "paused"] },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["ownerId", "title", "domain", "progress", "status", "createdAt", "updatedAt"]
+    },
+    "HealthLog": {
+      "title": "Health Log",
+      "description": "Daily biometric and workout record logged manually or synced via Nothing Smartwatch -> Health Connect -> Google Health API.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "date": { "type": "string", "maxLength": 10, "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+        "steps": { "type": "number" },
+        "activeMinutes": { "type": "number" },
+        "restingHeartRate": { "type": "number" },
+        "sleepHours": { "type": "number" },
+        "workoutType": { "type": "string", "maxLength": 80 },
+        "workoutMinutes": { "type": "number" },
+        "energyLevel": { "type": "number" },
+        "source": { "type": "string", "enum": ["manual", "nothing_watch_health_connect", "google_health_api"] },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["ownerId", "date", "steps", "activeMinutes", "restingHeartRate", "sleepHours", "workoutMinutes", "energyLevel", "source", "updatedAt"]
+    },
+    "Skill": {
+      "title": "Portable Skill",
+      "description": "Custom or imported agent skill in portable SKILL.md format with YAML frontmatter and structured instructions.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "slug": { "type": "string", "maxLength": 64, "pattern": "^[a-z0-9][a-z0-9-]{0,63}$" },
+        "title": { "type": "string", "maxLength": 120 },
+        "description": { "type": "string", "maxLength": 600 },
+        "category": { "type": "string", "enum": ["orchestration", "workspace", "fitness", "career", "coding", "custom"] },
+        "instructions": { "type": "string", "maxLength": 16000 },
+        "guardrails": { "type": "string", "maxLength": 4000 },
+        "tagsText": { "type": "string", "maxLength": 200 },
+        "source": { "type": "string", "enum": ["builder", "imported_file", "imported_paste", "imported_url", "template"] },
+        "sourceOrigin": { "type": "string", "maxLength": 500 },
+        "status": { "type": "string", "enum": ["active", "draft", "archived"] },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["ownerId", "slug", "title", "description", "category", "instructions", "source", "status", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/workspaceAccounts/{accountDocId}": {
+      "schema": "WorkspaceAccount",
+      "description": "Connected Google Workspace account slot metadata (slots 1, 2, 3)"
+    },
+    "/workspaceItems/{itemId}": {
+      "schema": "WorkspaceItem",
+      "description": "Unified Workspace inbox, calendar, Meet, Drive, and Task items"
+    },
+    "/reminders/{reminderId}": {
+      "schema": "Reminder",
+      "description": "User reminders and scheduled actions"
+    },
+    "/goals/{goalId}": {
+      "schema": "Goal",
+      "description": "Long-term goals and progress"
+    },
+    "/healthLogs/{logId}": {
+      "schema": "HealthLog",
+      "description": "Daily health metrics and workouts"
+    },
+    "/skills/{skillId}": {
+      "schema": "Skill",
+      "description": "Custom and imported portable SKILL.md definitions"
+    }
+  }
+}

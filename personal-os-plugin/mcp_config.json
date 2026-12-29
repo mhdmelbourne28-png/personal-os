@@ -1,0 +1,7 @@
+{
+  "mcpServers": {
+    "personal-os": {
+      "url": "https://my-personal-os.cloud.run/mcp"
+    }
+  }
+}

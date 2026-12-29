@@ -1,0 +1,2681 @@
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import {
+  GoogleAuthProvider,
+  onAuthStateChanged,
+  signInWithPopup,
+  signOut,
+  type User,
+} from 'firebase/auth';
+import {
+  addDoc,
+  collection,
+  deleteDoc,
+  doc,
+  onSnapshot,
+  query,
+  setDoc,
+  updateDoc,
+  where,
+  writeBatch,
+  type Unsubscribe,
+} from 'firebase/firestore';
+import {
+  AlertTriangle,
+  Bot,
+  Calendar,
+  CheckCircle2,
+  Circle,
+  Clock,
+  ExternalLink,
+  FileText,
+  Flame,
+  HeartPulse,
+  LayoutDashboard,
+  Layers,
+  LogOut,
+  Mail,
+  Plus,
+  RefreshCw,
+  ShieldCheck,
+  Sparkles,
+  Target,
+  Trash2,
+  Video,
+  Workflow,
+} from 'lucide-react';
+import { auth, db, handleFirestoreError, OperationType } from './firebase';
+import {
+  clearAllAccessTokens,
+  hasValidSlotToken,
+  initGoogleAuth,
+  isClientIdConfigured,
+  resolveClientId,
+  revokeSlotAccessToken,
+  SCOPES,
+} from './services/googleAuth';
+import {
+  createCalendarEvent,
+  createGmailDraft,
+  createGoogleTask,
+  detectScheduleConflicts,
+  extractSenderEmail,
+  findFreeWindowsAcrossAccounts,
+  syncWorkspaceSlot,
+} from './services/workspaceSync';
+import { slugifySkillName, type SkillDraft } from './services/skillParser';
+import type { ImportedHealthRow } from './services/healthAnalytics';
+import { GoogleAuthorizeButton } from './components/GoogleAuthorizeButton';
+import { SkillStudio } from './components/SkillStudio';
+import { AssistantHub } from './components/AssistantHub';
+import { AutomationsHub } from './components/AutomationsHub';
+import {
+  FitnessCoachHub,
+  type CryptoSelfTestResult,
+} from './components/FitnessCoachHub';
+import {
+  ConfirmActionModal,
+  type PendingConfirmation,
+} from './components/ConfirmActionModal';
+import type {
+  AccountSlot,
+  AssistantMessage,
+  AutomationContract,
+  AutomationEventLog,
+  CoachingPlan,
+  FreeTimeWindow,
+  Goal,
+  GoalDomain,
+  HealthConnectContract,
+  HealthLog,
+  NavTab,
+  PortableSkill,
+  PriorityLevel,
+  ProposedAction,
+  Reminder,
+  ReminderCategory,
+  SkillStatus,
+  WorkspaceAccount,
+  WorkspaceItem,
+  WorkspaceItemKind,
+} from './types';
+
+const DEFAULT_SLOT_LABELS: Record<AccountSlot, string> = {
+  1: 'Personal',
+  2: 'Work',
+  3: 'Projects',
+};
+
+const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: typeof LayoutDashboard }> = [
+  { id: 'command', label: 'Command Center', icon: LayoutDashboard },
+  { id: 'assistant', label: 'AI Assistant', icon: Bot },
+  { id: 'workspace', label: '3-Account Hub', icon: Layers },
+  { id: 'reminders', label: 'Reminders', icon: CheckCircle2 },
+  { id: 'health', label: 'Fitness Coach', icon: HeartPulse },
+  { id: 'goals', label: 'Future Goals', icon: Target },
+  { id: 'automations', label: 'Automations', icon: Workflow },
+  { id: 'skill', label: 'Skill Studio', icon: Sparkles },
+];
+
+function formatTimeShort(iso?: string): string {
+  if (!iso) return 'Anytime';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+function todayIsoDate(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
+function priorityBadge(p: PriorityLevel): string {
+  if (p === 'high') return 'border-rose-500/40 bg-rose-500/15 text-rose-300';
+  if (p === 'medium') return 'border-amber-500/40 bg-amber-500/15 text-amber-300';
+  return 'border-slate-600 bg-slate-800 text-slate-300';
+}
+
+function kindIcon(kind: WorkspaceItemKind) {
+  switch (kind) {
+    case 'email':
+      return <Mail className="h-4 w-4 text-sky-400" />;
+    case 'meet':
+      return <Video className="h-4 w-4 text-emerald-400" />;
+    case 'event':
+      return <Calendar className="h-4 w-4 text-indigo-400" />;
+    case 'drive':
+      return <FileText className="h-4 w-4 text-amber-400" />;
+    case 'task':
+      return <CheckCircle2 className="h-4 w-4 text-violet-400" />;
+  }
+}
+
+export default function App() {
+  const [user, setUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [activeTab, setActiveTab] = useState<NavTab>('command');
+  const [alertMessage, setAlertMessage] = useState<string | null>(null);
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [showBrowserSignInLink, setShowBrowserSignInLink] = useState(false);
+
+  // Realtime user-owned collections
+  const [accounts, setAccounts] = useState<WorkspaceAccount[]>([]);
+  const [items, setItems] = useState<WorkspaceItem[]>([]);
+  const [reminders, setReminders] = useState<Reminder[]>([]);
+  const [goals, setGoals] = useState<Goal[]>([]);
+  const [healthLogs, setHealthLogs] = useState<HealthLog[]>([]);
+  const [skills, setSkills] = useState<PortableSkill[]>([]);
+
+  // Transient UI state
+  const [syncingSlot, setSyncingSlot] = useState<AccountSlot | null>(null);
+  const [slotLabels, setSlotLabels] = useState<Record<AccountSlot, string>>(DEFAULT_SLOT_LABELS);
+  const [slotTokenTick, setSlotTokenTick] = useState(0);
+  const [filterSlot, setFilterSlot] = useState<0 | AccountSlot>(0);
+  const [filterKind, setFilterKind] = useState<'all' | WorkspaceItemKind>('all');
+
+  // Coaching plan & health connect contract
+  const [coachingPlan, setCoachingPlan] = useState<CoachingPlan | null>(null);
+  const [generatingPlan, setGeneratingPlan] = useState(false);
+  const [healthContract, setHealthContract] = useState<HealthConnectContract | null>(null);
+  const [simulatingSync, setSimulatingSync] = useState(false);
+  const [lastSimulatedPayload, setLastSimulatedPayload] = useState<string | null>(null);
+  const [runningSelfTest, setRunningSelfTest] = useState(false);
+  const [selfTestResult, setSelfTestResult] = useState<CryptoSelfTestResult | null>(null);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  // Confirmation modal state
+  const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmation | null>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
+
+  // Quick-add reminder form
+  const [remTitle, setRemTitle] = useState('');
+  const [remCategory, setRemCategory] = useState<ReminderCategory>('work');
+  const [remPriority, setRemPriority] = useState<PriorityLevel>('medium');
+  const [remDue, setRemDue] = useState('');
+  const [remGoalId, setRemGoalId] = useState('');
+  const [remNotes, setRemNotes] = useState('');
+
+  // Goal form
+  const [goalTitle, setGoalTitle] = useState('');
+  const [goalDomain, setGoalDomain] = useState<GoalDomain>('career');
+  const [goalTargetDate, setGoalTargetDate] = useState('');
+  const [goalNextAction, setGoalNextAction] = useState('');
+
+  // Health log form
+  const [healthDate, setHealthDate] = useState(todayIsoDate());
+  const [healthSteps, setHealthSteps] = useState('8500');
+  const [healthActiveMin, setHealthActiveMin] = useState('45');
+  const [healthRhr, setHealthRhr] = useState('59');
+  const [healthSleep, setHealthSleep] = useState('7.4');
+  const [healthWorkoutType, setHealthWorkoutType] = useState('Zone 2 Run');
+  const [healthWorkoutMin, setHealthWorkoutMin] = useState('35');
+  const [healthEnergy, setHealthEnergy] = useState('4');
+  const [healthNotes, setHealthNotes] = useState('');
+
+  // Guarded Workspace creation forms
+  const [newCalSlot, setNewCalSlot] = useState<AccountSlot>(1);
+  const [newCalTitle, setNewCalTitle] = useState('');
+  const [newCalStart, setNewCalStart] = useState('');
+  const [newCalDuration, setNewCalDuration] = useState('30');
+  const [newTaskSlot, setNewTaskSlot] = useState<AccountSlot>(1);
+  const [newTaskTitle, setNewTaskTitle] = useState('');
+
+  // Portable skill preferences
+  const [skillWakeTime, setSkillWakeTime] = useState('06:30');
+  const [skillWorkWindow, setSkillWorkWindow] = useState('09:00–17:30');
+  const [skillCoachTone, setSkillCoachTone] = useState('Direct, encouraging, data-driven');
+
+  // Phase 4A: AI Assistant, Auto-Sync Pulse & Meeting Alerts
+  const [assistantMessages, setAssistantMessages] = useState<AssistantMessage[]>([]);
+  const [runningAssistant, setRunningAssistant] = useState(false);
+  const [selectedSkillId, setSelectedSkillId] = useState('');
+  const [executedActionIds, setExecutedActionIds] = useState<Record<string, boolean>>({});
+  const [autoSyncMinutes, setAutoSyncMinutes] = useState<0 | 5 | 15>(0);
+  const [autoSyncing, setAutoSyncing] = useState(false);
+  const [lastAutoSyncAt, setLastAutoSyncAt] = useState<string | null>(null);
+  const [notificationsEnabled, setNotificationsEnabled] = useState(false);
+  const [notificationPermission, setNotificationPermission] = useState<
+    NotificationPermission | 'unsupported'
+  >(() =>
+    typeof window !== 'undefined' && 'Notification' in window
+      ? window.Notification.permission
+      : 'unsupported'
+  );
+  const notifiedEventIdsRef = useRef<Set<string>>(new Set());
+
+  // Phase 4B: Automations & Universal Webhook Hub state
+  const [automationContract, setAutomationContract] = useState<AutomationContract | null>(null);
+  const [automationEvents, setAutomationEvents] = useState<AutomationEventLog[]>([]);
+  const [simulatingAutomationEvent, setSimulatingAutomationEvent] = useState(false);
+  const [loadingAutomationEvents, setLoadingAutomationEvents] = useState(false);
+
+  const standaloneUrl = useMemo(() => {
+    const u = new URL(window.location.href);
+    if (u.hostname === '127.0.0.1') u.hostname = 'localhost';
+    return u.toString();
+  }, []);
+
+  // Update document title on tab switches (WCAG 2.4.2)
+  useEffect(() => {
+    const nav = NAV_ITEMS.find((n) => n.id === activeTab);
+    document.title = nav ? `${nav.label} | Personal OS` : 'Personal OS';
+  }, [activeTab]);
+
+  // Normalize 127.0.0.1 to localhost before signInWithPopup
+  useEffect(() => {
+    if (window.location.hostname === '127.0.0.1') {
+      const target = new URL(window.location.href);
+      target.hostname = 'localhost';
+      window.location.replace(target.toString());
+      return;
+    }
+    if (window.self !== window.top) {
+      setShowBrowserSignInLink(true);
+    }
+    const timer = window.setTimeout(() => initGoogleAuth(), 400);
+    return () => window.clearTimeout(timer);
+  }, []);
+
+  // Fetch public Health Connect & Universal Automation webhook contracts
+  useEffect(() => {
+    fetch('/api/integrations/health-connect/contract')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data) setHealthContract(data as HealthConnectContract);
+      })
+      .catch(() => {
+        // Non-blocking
+      });
+
+    fetch('/api/integrations/events/contract')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data) setAutomationContract(data as AutomationContract);
+      })
+      .catch(() => {
+        // Non-blocking
+      });
+  }, []);
+
+  // Auth state + strictly gated real-time listeners
+  useEffect(() => {
+    const unsubs: Unsubscribe[] = [];
+    const clearListeners = () => {
+      while (unsubs.length > 0) {
+        unsubs.pop()?.();
+      }
+    };
+
+    const unsubAuth = onAuthStateChanged(auth, (currentUser) => {
+      clearListeners();
+      setUser(currentUser);
+      setAuthReady(true);
+
+      if (!currentUser) {
+        clearAllAccessTokens();
+        setSlotTokenTick((t) => t + 1);
+        setAccounts([]);
+        setItems([]);
+        setReminders([]);
+        setGoals([]);
+        setHealthLogs([]);
+        setSkills([]);
+        setCoachingPlan(null);
+        return;
+      }
+
+      const uid = currentUser.uid;
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'workspaceAccounts'), where('ownerId', '==', uid)),
+          (snap) => {
+            const rows = snap.docs
+              .map((d) => ({ id: d.id, ...(d.data() as Omit<WorkspaceAccount, 'id'>) }))
+              .sort((a, b) => a.slot - b.slot);
+            setAccounts(rows);
+            setSlotLabels((prev) => {
+              const next = { ...prev };
+              for (const row of rows) next[row.slot] = row.label;
+              return next;
+            });
+          },
+          (err) => handleFirestoreError(err, OperationType.LIST, 'workspaceAccounts')
+        )
+      );
+
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'workspaceItems'), where('ownerId', '==', uid)),
+          (snap) => {
+            const rows = snap.docs
+              .map((d) => ({ id: d.id, ...(d.data() as Omit<WorkspaceItem, 'id'>) }))
+              .sort((a, b) => (b.eventTime || b.updatedAt).localeCompare(a.eventTime || a.updatedAt));
+            setItems(rows);
+          },
+          (err) => handleFirestoreError(err, OperationType.LIST, 'workspaceItems')
+        )
+      );
+
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'reminders'), where('ownerId', '==', uid)),
+          (snap) => {
+            const rows = snap.docs
+              .map((d) => ({ id: d.id, ...(d.data() as Omit<Reminder, 'id'>) }))
+              .sort((a, b) => Number(a.completed) - Number(b.completed) || b.updatedAt.localeCompare(a.updatedAt));
+            setReminders(rows);
+          },
+          (err) => handleFirestoreError(err, OperationType.LIST, 'reminders')
+        )
+      );
+
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'goals'), where('ownerId', '==', uid)),
+          (snap) => {
+            const rows = snap.docs
+              .map((d) => ({ id: d.id, ...(d.data() as Omit<Goal, 'id'>) }))
+              .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+            setGoals(rows);
+          },
+          (err) => handleFirestoreError(err, OperationType.LIST, 'goals')
+        )
+      );
+
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'healthLogs'), where('ownerId', '==', uid)),
+          (snap) => {
+            const rows = snap.docs
+              .map((d) => ({ id: d.id, ...(d.data() as Omit<HealthLog, 'id'>) }))
+              .sort((a, b) => b.date.localeCompare(a.date));
+            setHealthLogs(rows);
+          },
+          (err) => handleFirestoreError(err, OperationType.LIST, 'healthLogs')
+        )
+      );
+
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'skills'), where('ownerId', '==', uid)),
+          (snap) => {
+            const rows = snap.docs
+              .map((d) => ({ id: d.id, ...(d.data() as Omit<PortableSkill, 'id'>) }))
+              .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+            setSkills(rows);
+          },
+          (err) => handleFirestoreError(err, OperationType.LIST, 'skills')
+        )
+      );
+    });
+
+    return () => {
+      clearListeners();
+      unsubAuth();
+    };
+  }, []);
+
+  async function ensureSignedIn(): Promise<User | null> {
+    if (auth.currentUser) return auth.currentUser;
+    setAlertMessage(null);
+    try {
+      const result = await signInWithPopup(auth, new GoogleAuthProvider());
+      setShowBrowserSignInLink(false);
+      return result.user;
+    } catch (err) {
+      const code = (err as { code?: string })?.code || '';
+      const msg = err instanceof Error ? err.message : String(err);
+      if (
+        code === 'auth/popup-blocked' ||
+        code === 'auth/popup-closed-by-user' ||
+        code === 'auth/cancelled-popup-request' ||
+        code === 'auth/unauthorized-domain'
+      ) {
+        setShowBrowserSignInLink(true);
+      }
+      setAlertMessage(`Sign-in did not complete: ${msg}`);
+      return null;
+    }
+  }
+
+  async function handleSignOut() {
+    clearAllAccessTokens();
+    setSlotTokenTick((t) => t + 1);
+    await signOut(auth);
+    setStatusMessage('Signed out and cleared all active session tokens.');
+  }
+
+  const conflicts = useMemo(() => detectScheduleConflicts(items), [items]);
+  const latestHealth = healthLogs[0] || null;
+  const openReminders = useMemo(() => reminders.filter((r) => !r.completed), [reminders]);
+  const highPriorityEmails = useMemo(
+    () => items.filter((i) => i.kind === 'email' && i.priority === 'high' && i.status === 'active'),
+    [items]
+  );
+  const upcomingEvents = useMemo(
+    () => items.filter((i) => (i.kind === 'event' || i.kind === 'meet') && i.status === 'active'),
+    [items]
+  );
+  const activeGoals = useMemo(() => goals.filter((g) => g.status === 'active'), [goals]);
+
+  const filteredItems = useMemo(
+    () =>
+      items.filter((i) => {
+        if (filterSlot !== 0 && i.accountSlot !== filterSlot) return false;
+        if (filterKind !== 'all' && i.kind !== filterKind) return false;
+        return true;
+      }),
+    [items, filterSlot, filterKind]
+  );
+
+  // Quick readiness preview even before backend coaching call
+  const liveReadiness = useMemo(() => {
+    if (!latestHealth) return null;
+    let s = 50;
+    s += (latestHealth.sleepHours - 6.5) * 14;
+    s += (65 - latestHealth.restingHeartRate) * 1.1;
+    s += (latestHealth.energyLevel - 3) * 8;
+    s -= Math.max(0, upcomingEvents.length - 4) * 3;
+    s -= conflicts.length * 6;
+    return Math.round(Math.max(20, Math.min(98, s)));
+  }, [latestHealth, upcomingEvents.length, conflicts.length]);
+
+  async function handleSaveSkill(draft: SkillDraft): Promise<boolean> {
+    setAlertMessage(null);
+    const activeUser = await ensureSignedIn();
+    if (!activeUser) return false;
+
+    const nowIso = new Date().toISOString();
+    const safeSlug = slugifySkillName(draft.slug || draft.title);
+    const payload = {
+      slug: safeSlug,
+      title: draft.title.trim().slice(0, 120),
+      description: draft.description.trim().slice(0, 600),
+      category: draft.category,
+      instructions: draft.instructions.trim().slice(0, 16000),
+      guardrails: draft.guardrails.trim().slice(0, 4000),
+      tagsText: draft.tagsText.trim().slice(0, 200),
+      sourceOrigin: draft.sourceOrigin.trim().slice(0, 500),
+      status: draft.status,
+      updatedAt: nowIso,
+    };
+
+    try {
+      if (draft.id) {
+        await updateDoc(doc(db, 'skills', draft.id), payload);
+        setStatusMessage(`Updated skill "${payload.title}" (/${payload.slug}).`);
+      } else {
+        await addDoc(collection(db, 'skills'), {
+          ...payload,
+          ownerId: activeUser.uid,
+          source: draft.source,
+          createdAt: nowIso,
+        });
+        setStatusMessage(`Saved skill "${payload.title}" (/${payload.slug}) to your library.`);
+      }
+      return true;
+    } catch (err) {
+      handleFirestoreError(err, draft.id ? OperationType.UPDATE : OperationType.CREATE, 'skills');
+    }
+  }
+
+  async function handleToggleSkillStatus(skill: PortableSkill, nextStatus: SkillStatus) {
+    if (!auth.currentUser) return;
+    try {
+      await updateDoc(doc(db, 'skills', skill.id), {
+        status: nextStatus,
+        updatedAt: new Date().toISOString(),
+      });
+      setStatusMessage(`Skill "${skill.title}" marked ${nextStatus}.`);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `skills/${skill.id}`);
+    }
+  }
+
+  function handleRequestDeleteSkill(skill: PortableSkill) {
+    setPendingConfirm({
+      actionLabel: 'Delete Portable Skill',
+      targetAccount: 'Personal OS Skill Library',
+      targetTitle: `${skill.title} (/${skill.slug})`,
+      affectedCount: 1,
+      details:
+        'Permanently removes this skill from your library. Export its SKILL.md first if you want a local backup.',
+      confirmText: 'Delete Skill',
+      onConfirm: async () => {
+        if (!auth.currentUser) return;
+        await deleteDoc(doc(db, 'skills', skill.id));
+        setStatusMessage(`Deleted skill "${skill.title}".`);
+      },
+    });
+  }
+
+  async function handleFetchRemoteSkill(
+    rawUrl: string
+  ): Promise<{ content: string; resolvedUrl: string }> {
+    const activeUser = await ensureSignedIn();
+    if (!activeUser) {
+      throw new Error('Sign in with Google to import a skill from a GitHub URL.');
+    }
+    const idToken = await activeUser.getIdToken();
+    const resp = await fetch('/api/skills/fetch-url', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({ url: rawUrl }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      throw new Error(data.error || `Failed to import skill (HTTP ${resp.status}).`);
+    }
+    return data as { content: string; resolvedUrl: string };
+  }
+
+  async function handleConnectAndSyncSlot(slot: AccountSlot, forceAccountPicker = false) {
+    setAlertMessage(null);
+    setStatusMessage(null);
+    const activeUser = await ensureSignedIn();
+    if (!activeUser) return;
+
+    const label = (slotLabels[slot].trim() || DEFAULT_SLOT_LABELS[slot]).slice(0, 60);
+    setSyncingSlot(slot);
+    try {
+      const synced = await syncWorkspaceSlot(slot, label, { forceAccountPicker });
+      const nowIso = new Date().toISOString();
+      const accountDocId = `${activeUser.uid}_slot_${slot}`;
+
+      await setDoc(doc(db, 'workspaceAccounts', accountDocId), {
+        ownerId: activeUser.uid,
+        slot,
+        label,
+        email: synced.email,
+        lastSyncedAt: nowIso,
+        unreadCount: synced.unreadCount,
+        upcomingEventsCount: synced.upcomingEventsCount,
+        recentFilesCount: synced.recentFilesCount,
+        updatedAt: nowIso,
+      });
+
+      // Replace previous cached items for this slot atomically
+      const batch = writeBatch(db);
+      for (const old of items.filter((i) => i.accountSlot === slot)) {
+        batch.delete(doc(db, 'workspaceItems', old.id));
+      }
+      for (const item of synced.items) {
+        const ref = doc(collection(db, 'workspaceItems'));
+        batch.set(ref, { ...item, ownerId: activeUser.uid });
+      }
+      await batch.commit();
+
+      setSlotTokenTick((t) => t + 1);
+      if (synced.warnings.length > 0) {
+        setAlertMessage(
+          `Synced ${synced.items.length} items from ${label} (${synced.email}), with ${synced.warnings.length} API warning(s): ${synced.warnings.join(' | ')}`
+        );
+      } else {
+        setStatusMessage(
+          `Synced ${synced.items.length} items from ${label} (${synced.email}).`
+        );
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setAlertMessage(msg);
+      setSlotTokenTick((t) => t + 1);
+    } finally {
+      setSyncingSlot(null);
+    }
+  }
+
+  function handleDisconnectSlot(slot: AccountSlot) {
+    revokeSlotAccessToken(slot);
+    setSlotTokenTick((t) => t + 1);
+    setStatusMessage(`Cleared active session token for Slot ${slot} (${slotLabels[slot]}).`);
+  }
+
+  async function handleAddReminder(e: FormEvent) {
+    e.preventDefault();
+    const title = remTitle.trim();
+    if (!title) return;
+    const activeUser = await ensureSignedIn();
+    if (!activeUser) return;
+    const nowIso = new Date().toISOString();
+    try {
+      await addDoc(collection(db, 'reminders'), {
+        ownerId: activeUser.uid,
+        title: title.slice(0, 240),
+        category: remCategory,
+        dueAt: remDue ? new Date(remDue).toISOString() : '',
+        priority: remPriority,
+        completed: false,
+        linkedGoalId: remGoalId || '',
+        notes: remNotes.trim().slice(0, 1000),
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+      setRemTitle('');
+      setRemDue('');
+      setRemGoalId('');
+      setRemNotes('');
+      setStatusMessage('Reminder saved.');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, 'reminders');
+    }
+  }
+
+  async function handleToggleReminder(r: Reminder) {
+    if (!auth.currentUser) return;
+    try {
+      await updateDoc(doc(db, 'reminders', r.id), {
+        completed: !r.completed,
+        updatedAt: new Date().toISOString(),
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `reminders/${r.id}`);
+    }
+  }
+
+  async function handleDeleteReminder(id: string) {
+    if (!auth.currentUser) return;
+    try {
+      await deleteDoc(doc(db, 'reminders', id));
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `reminders/${id}`);
+    }
+  }
+
+  async function handleAddGoal(e: FormEvent) {
+    e.preventDefault();
+    const title = goalTitle.trim();
+    if (!title) return;
+    const activeUser = await ensureSignedIn();
+    if (!activeUser) return;
+    const nowIso = new Date().toISOString();
+    try {
+      await addDoc(collection(db, 'goals'), {
+        ownerId: activeUser.uid,
+        title: title.slice(0, 240),
+        domain: goalDomain,
+        targetDate: goalTargetDate.slice(0, 32),
+        progress: 0,
+        nextAction: goalNextAction.trim().slice(0, 300),
+        status: 'active',
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+      setGoalTitle('');
+      setGoalTargetDate('');
+      setGoalNextAction('');
+      setStatusMessage('Goal created.');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, 'goals');
+    }
+  }
+
+  async function handleGoalProgress(goal: Goal, progress: number) {
+    if (!auth.currentUser) return;
+    const clamped = Math.max(0, Math.min(100, Math.round(progress)));
+    try {
+      await updateDoc(doc(db, 'goals', goal.id), {
+        progress: clamped,
+        status: clamped >= 100 ? 'completed' : 'active',
+        updatedAt: new Date().toISOString(),
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `goals/${goal.id}`);
+    }
+  }
+
+  async function handleDeleteGoal(id: string) {
+    if (!auth.currentUser) return;
+    try {
+      await deleteDoc(doc(db, 'goals', id));
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `goals/${id}`);
+    }
+  }
+
+  async function handleSaveHealthLog(e: FormEvent) {
+    e.preventDefault();
+    const activeUser = await ensureSignedIn();
+    if (!activeUser) return;
+    if (!/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(healthDate)) {
+      setAlertMessage('Please enter a valid date (YYYY-MM-DD).');
+      return;
+    }
+    const logId = `${activeUser.uid}_${healthDate}`;
+    const nowIso = new Date().toISOString();
+    try {
+      await setDoc(doc(db, 'healthLogs', logId), {
+        ownerId: activeUser.uid,
+        date: healthDate,
+        steps: Math.max(0, Math.min(200000, Math.round(Number(healthSteps) || 0))),
+        activeMinutes: Math.max(0, Math.min(1440, Math.round(Number(healthActiveMin) || 0))),
+        restingHeartRate: Math.max(30, Math.min(220, Math.round(Number(healthRhr) || 60))),
+        sleepHours: Math.max(0, Math.min(24, Number(healthSleep) || 0)),
+        workoutType: healthWorkoutType.trim().slice(0, 80),
+        workoutMinutes: Math.max(0, Math.min(1440, Math.round(Number(healthWorkoutMin) || 0))),
+        energyLevel: Math.max(1, Math.min(5, Math.round(Number(healthEnergy) || 3))),
+        source: 'manual',
+        notes: healthNotes.trim().slice(0, 1000),
+        updatedAt: nowIso,
+      });
+      setStatusMessage(`Health log saved for ${healthDate}.`);
+      setHealthNotes('');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, `healthLogs/${logId}`);
+    }
+  }
+
+  async function handleSimulateWebhookSync() {
+    setAlertMessage(null);
+    const activeUser = await ensureSignedIn();
+    if (!activeUser) return;
+    setSimulatingSync(true);
+    try {
+      const idToken = await activeUser.getIdToken();
+      const resp = await fetch('/api/integrations/health-connect/simulate', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({
+          steps: Number(healthSteps) || 9640,
+          activeMinutes: Number(healthActiveMin) || 52,
+          restingHeartRate: Number(healthRhr) || 57,
+          sleepHours: Number(healthSleep) || 7.6,
+          workoutType: healthWorkoutType.trim() || 'Nothing Watch — Zone 2 Run',
+          workoutMinutes: Number(healthWorkoutMin) || 38,
+          energyLevel: Number(healthEnergy) || 4,
+        }),
+      });
+      if (!resp.ok) {
+        const text = await resp.text();
+        throw new Error(`Sync simulation failed (${resp.status}): ${text}`);
+      }
+      const data = await resp.json();
+      setLastSimulatedPayload(JSON.stringify(data.webhookArrayPayload, null, 2));
+      setStatusMessage(data.persistenceNote || 'Smartwatch webhook pipeline verified.');
+    } catch (err) {
+      setAlertMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSimulatingSync(false);
+    }
+  }
+
+  async function handleBulkImportHealthLogs(rows: ImportedHealthRow[]): Promise<boolean> {
+    if (!rows.length) return false;
+    setAlertMessage(null);
+    const activeUser = await ensureSignedIn();
+    if (!activeUser) return false;
+    const nowIso = new Date().toISOString();
+    try {
+      const batch = writeBatch(db);
+      for (const row of rows.slice(0, 30)) {
+        const logId = `${activeUser.uid}_${row.date}`;
+        batch.set(doc(db, 'healthLogs', logId), {
+          ownerId: activeUser.uid,
+          date: row.date,
+          steps: Math.max(0, Math.min(200000, Math.round(row.steps))),
+          activeMinutes: Math.max(0, Math.min(1440, Math.round(row.activeMinutes))),
+          restingHeartRate: Math.max(30, Math.min(220, Math.round(row.restingHeartRate))),
+          sleepHours: Math.max(0, Math.min(24, Number(row.sleepHours))),
+          workoutType: (row.workoutType || '').slice(0, 80),
+          workoutMinutes: Math.max(0, Math.min(1440, Math.round(row.workoutMinutes))),
+          energyLevel: Math.max(1, Math.min(5, Math.round(row.energyLevel))),
+          source: row.source,
+          notes: (row.notes || '').slice(0, 1000),
+          updatedAt: nowIso,
+        });
+      }
+      await batch.commit();
+      setStatusMessage(`Imported ${rows.length} daily watch health log(s) into your biometric history.`);
+      return true;
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, 'healthLogs/batch');
+      return false;
+    }
+  }
+
+  async function handleRunSignatureSelfTest() {
+    setAlertMessage(null);
+    const activeUser = await ensureSignedIn();
+    if (!activeUser) return;
+    setRunningSelfTest(true);
+    try {
+      const idToken = await activeUser.getIdToken();
+      const resp = await fetch('/api/integrations/health-connect/verify-selftest', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${idToken}` },
+      });
+      if (!resp.ok) {
+        const text = await resp.text();
+        throw new Error(`Signature self-test failed (${resp.status}): ${text}`);
+      }
+      const data = (await resp.json()) as CryptoSelfTestResult;
+      setSelfTestResult(data);
+      setStatusMessage(
+        data.passed
+          ? `Tink ECDSA P-256 verification passed (valid accepted, tampered rejected).`
+          : 'Tink ECDSA signature self-test failed.'
+      );
+    } catch (err) {
+      setAlertMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRunningSelfTest(false);
+    }
+  }
+
+  async function copyWithFeedback(key: string, value: string) {
+    await navigator.clipboard.writeText(value);
+    setCopiedKey(key);
+    window.setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 2000);
+  }
+
+  async function handleGenerateCoachingPlan() {
+    setAlertMessage(null);
+    const activeUser = await ensureSignedIn();
+    if (!activeUser) return;
+    setGeneratingPlan(true);
+    try {
+      const idToken = await activeUser.getIdToken();
+      const resp = await fetch('/api/coach/plan', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({
+          upcomingEventsCount: upcomingEvents.length,
+          conflictCount: conflicts.length,
+          highPriorityEmailsCount: highPriorityEmails.length,
+          openRemindersCount: openReminders.length,
+          latestHealth,
+          activeGoals: activeGoals.map((g) => ({
+            title: g.title,
+            domain: g.domain,
+            progress: g.progress,
+            nextAction: g.nextAction || '',
+          })),
+        }),
+      });
+      if (!resp.ok) {
+        const text = await resp.text();
+        throw new Error(`Coaching service error (${resp.status}): ${text}`);
+      }
+      const plan = (await resp.json()) as CoachingPlan;
+      setCoachingPlan(plan);
+      setStatusMessage(
+        plan.coachMode === 'gemini'
+          ? 'AI coaching & orchestration plan updated.'
+          : 'Daily coaching & orchestration plan updated.'
+      );
+    } catch (err) {
+      setAlertMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setGeneratingPlan(false);
+    }
+  }
+
+  function requestCreateCalendarEvent(e: FormEvent) {
+    e.preventDefault();
+    if (!newCalTitle.trim() || !newCalStart) {
+      setAlertMessage('Provide an event title and start date/time.');
+      return;
+    }
+    const start = new Date(newCalStart);
+    if (Number.isNaN(start.getTime())) {
+      setAlertMessage('Invalid event start date/time.');
+      return;
+    }
+    const durationMin = Math.max(15, Math.min(480, Number(newCalDuration) || 30));
+    const end = new Date(start.getTime() + durationMin * 60_000);
+    const acc = accounts.find((a) => a.slot === newCalSlot);
+    setPendingConfirm({
+      actionLabel: 'Create Calendar Event',
+      targetAccount: `Slot ${newCalSlot} (${slotLabels[newCalSlot]}${acc ? ` • ${acc.email}` : ''})`,
+      targetTitle: newCalTitle.trim(),
+      affectedCount: 1,
+      details: `Starts ${formatTimeShort(start.toISOString())} for ${durationMin} minutes. This writes directly to the selected Google Calendar.`,
+      confirmText: 'Create Event',
+      onConfirm: async () => {
+        await createCalendarEvent(newCalSlot, {
+          summary: newCalTitle.trim(),
+          startIso: start.toISOString(),
+          endIso: end.toISOString(),
+        });
+        setNewCalTitle('');
+        setNewCalStart('');
+        setStatusMessage(`Calendar event created in Slot ${newCalSlot}.`);
+      },
+    });
+  }
+
+  function requestCreateGoogleTask(e: FormEvent) {
+    e.preventDefault();
+    if (!newTaskTitle.trim()) {
+      setAlertMessage('Provide a task title.');
+      return;
+    }
+    const acc = accounts.find((a) => a.slot === newTaskSlot);
+    setPendingConfirm({
+      actionLabel: 'Create Google Task',
+      targetAccount: `Slot ${newTaskSlot} (${slotLabels[newTaskSlot]}${acc ? ` • ${acc.email}` : ''})`,
+      targetTitle: newTaskTitle.trim(),
+      affectedCount: 1,
+      details: 'Adds this item to the selected account’s default Google Tasks list.',
+      confirmText: 'Create Task',
+      onConfirm: async () => {
+        await createGoogleTask(newTaskSlot, { title: newTaskTitle.trim() });
+        setNewTaskTitle('');
+        setStatusMessage(`Google Task created in Slot ${newTaskSlot}.`);
+      },
+    });
+  }
+
+  async function executePendingConfirmation() {
+    if (!pendingConfirm) return;
+    setConfirmBusy(true);
+    setAlertMessage(null);
+    try {
+      await pendingConfirm.onConfirm();
+      setPendingConfirm(null);
+    } catch (err) {
+      setAlertMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setConfirmBusy(false);
+    }
+  }
+
+  // Use slotTokenTick so indicator badges refresh after token connect/clear
+  const connectedSlots = useMemo(() => {
+    void slotTokenTick;
+    return {
+      1: hasValidSlotToken(1),
+      2: hasValidSlotToken(2),
+      3: hasValidSlotToken(3),
+    };
+  }, [slotTokenTick]);
+
+  const freeWindows = useMemo(() => findFreeWindowsAcrossAccounts(items), [items]);
+  const itemsRef = useRef<WorkspaceItem[]>(items);
+  itemsRef.current = items;
+  const slotLabelsRef = useRef<Record<AccountSlot, string>>(slotLabels);
+  slotLabelsRef.current = slotLabels;
+
+  const silentSyncAllConnectedSlots = useCallback(async () => {
+    const activeUser = auth.currentUser;
+    if (!activeUser) return;
+    const liveSlots = ([1, 2, 3] as AccountSlot[]).filter((s) => hasValidSlotToken(s));
+    if (liveSlots.length === 0) return;
+
+    setAutoSyncing(true);
+    let refreshedCount = 0;
+    try {
+      for (const slot of liveSlots) {
+        try {
+          const label = (
+            slotLabelsRef.current[slot]?.trim() || DEFAULT_SLOT_LABELS[slot]
+          ).slice(0, 60);
+          const synced = await syncWorkspaceSlot(slot, label, { interactive: false });
+          const nowIso = new Date().toISOString();
+          const accountDocId = `${activeUser.uid}_slot_${slot}`;
+
+          await setDoc(doc(db, 'workspaceAccounts', accountDocId), {
+            ownerId: activeUser.uid,
+            slot,
+            label,
+            email: synced.email,
+            lastSyncedAt: nowIso,
+            unreadCount: synced.unreadCount,
+            upcomingEventsCount: synced.upcomingEventsCount,
+            recentFilesCount: synced.recentFilesCount,
+            updatedAt: nowIso,
+          });
+
+          const batch = writeBatch(db);
+          for (const old of itemsRef.current.filter((i) => i.accountSlot === slot)) {
+            batch.delete(doc(db, 'workspaceItems', old.id));
+          }
+          for (const item of synced.items) {
+            const ref = doc(collection(db, 'workspaceItems'));
+            batch.set(ref, { ...item, ownerId: activeUser.uid });
+          }
+          await batch.commit();
+          refreshedCount += 1;
+        } catch {
+          // Silent pulse ignores expired tokens so it never triggers surprise popups
+        }
+      }
+      setSlotTokenTick((t) => t + 1);
+      if (refreshedCount > 0) {
+        setLastAutoSyncAt(new Date().toISOString());
+      }
+    } finally {
+      setAutoSyncing(false);
+    }
+  }, []);
+
+  // Visibility-aware background Auto-Sync Pulse (pauses in hidden tabs)
+  useEffect(() => {
+    if (!user || autoSyncMinutes === 0) return;
+    let intervalId: number | null = null;
+
+    const startTimer = () => {
+      if (intervalId !== null || document.visibilityState !== 'visible') return;
+      intervalId = window.setInterval(() => {
+        if (document.visibilityState === 'visible') {
+          void silentSyncAllConnectedSlots();
+        }
+      }, autoSyncMinutes * 60_000);
+    };
+
+    const stopTimer = () => {
+      if (intervalId !== null) {
+        window.clearInterval(intervalId);
+        intervalId = null;
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        startTimer();
+      } else {
+        stopTimer();
+      }
+    };
+
+    startTimer();
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      stopTimer();
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [user, autoSyncMinutes, silentSyncAllConnectedSlots]);
+
+  // Optional Desktop Alerts for meetings starting within 1-10 minutes
+  useEffect(() => {
+    if (!notificationsEnabled || typeof window === 'undefined' || !('Notification' in window)) {
+      return;
+    }
+    if (window.Notification.permission !== 'granted') return;
+
+    const checkUpcoming = () => {
+      const now = Date.now();
+      for (const ev of upcomingEvents) {
+        if (!ev.eventTime || !ev.eventTime.includes('T')) continue;
+        if (notifiedEventIdsRef.current.has(ev.id)) continue;
+        const startMs = Date.parse(ev.eventTime);
+        const minsAway = (startMs - now) / 60_000;
+        if (minsAway > 0 && minsAway <= 10) {
+          notifiedEventIdsRef.current.add(ev.id);
+          new window.Notification(`Starting in ${Math.max(1, Math.round(minsAway))} min: ${ev.title}`, {
+            body: `${ev.accountLabel} (${ev.accountEmail})${ev.meetLink ? ' • Google Meet ready' : ''}`,
+          });
+        }
+      }
+    };
+
+    checkUpcoming();
+    const tid = window.setInterval(checkUpcoming, 60_000);
+    return () => window.clearInterval(tid);
+  }, [notificationsEnabled, upcomingEvents]);
+
+  async function handleToggleNotifications() {
+    if (typeof window === 'undefined' || !('Notification' in window)) {
+      setNotificationPermission('unsupported');
+      return;
+    }
+    if (notificationsEnabled) {
+      setNotificationsEnabled(false);
+      setStatusMessage('Meeting desktop alerts paused.');
+      return;
+    }
+    if (window.Notification.permission === 'granted') {
+      setNotificationPermission('granted');
+      setNotificationsEnabled(true);
+      setStatusMessage('Meeting desktop alerts enabled (notifies 10 min before events).');
+      return;
+    }
+    const perm = await window.Notification.requestPermission();
+    setNotificationPermission(perm);
+    if (perm === 'granted') {
+      setNotificationsEnabled(true);
+      setStatusMessage('Meeting desktop alerts enabled.');
+    } else {
+      setAlertMessage('Browser notification permission was not granted.');
+    }
+  }
+
+  async function handleRunAssistantPrompt(promptText: string) {
+    setAlertMessage(null);
+    const activeUser = await ensureSignedIn();
+    if (!activeUser) return;
+
+    const selectedSkill =
+      skills.find((s) => s.id === selectedSkillId && s.status === 'active') || null;
+    const userMsg: AssistantMessage = {
+      id: `msg_u_${Date.now()}`,
+      role: 'user',
+      text: promptText,
+      createdAt: new Date().toISOString(),
+    };
+    setAssistantMessages((prev) => [...prev, userMsg]);
+    setRunningAssistant(true);
+
+    try {
+      const idToken = await activeUser.getIdToken();
+      const resp = await fetch('/api/assistant/run', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({
+          prompt: promptText,
+          activeSkill: selectedSkill
+            ? {
+                slug: selectedSkill.slug,
+                title: selectedSkill.title,
+                description: selectedSkill.description,
+                instructions: selectedSkill.instructions,
+                guardrails: selectedSkill.guardrails || '',
+              }
+            : null,
+          history: assistantMessages.slice(-6).map((m) => ({
+            role: m.role,
+            text: m.text.slice(0, 600),
+          })),
+          context: {
+            accounts: accounts.map((a) => ({
+              slot: a.slot,
+              label: a.label,
+              email: a.email,
+              unreadCount: a.unreadCount,
+              upcomingEventsCount: a.upcomingEventsCount,
+            })),
+            emails: highPriorityEmails.slice(0, 6).map((e) => ({
+              accountSlot: e.accountSlot,
+              accountLabel: e.accountLabel,
+              accountEmail: e.accountEmail,
+              title: e.title,
+              subtitle: e.subtitle || '',
+              senderEmail: extractSenderEmail(e.subtitle || ''),
+            })),
+            events: upcomingEvents.slice(0, 10).map((e) => ({
+              accountSlot: e.accountSlot,
+              accountLabel: e.accountLabel,
+              title: e.title,
+              startIso: e.eventTime || '',
+              endIso: e.eventEndTime || '',
+            })),
+            conflicts: conflicts.slice(0, 5).map((c) => ({
+              eventA: `${c.eventA.accountLabel}: ${c.eventA.title}`,
+              eventB: `${c.eventB.accountLabel}: ${c.eventB.title}`,
+              slotA: c.eventA.accountSlot,
+              slotB: c.eventB.accountSlot,
+              overlapStart: c.overlapStart,
+              overlapEnd: c.overlapEnd,
+            })),
+            freeWindows: freeWindows.slice(0, 5),
+            reminders: openReminders.slice(0, 8).map((r) => ({
+              title: r.title,
+              priority: r.priority,
+              category: r.category,
+              dueAt: r.dueAt || '',
+            })),
+            goals: activeGoals.slice(0, 5).map((g) => ({
+              id: g.id,
+              title: g.title,
+              domain: g.domain,
+              progress: g.progress,
+              nextAction: g.nextAction || '',
+            })),
+            latestHealth: latestHealth
+              ? {
+                  date: latestHealth.date,
+                  sleepHours: latestHealth.sleepHours,
+                  restingHeartRate: latestHealth.restingHeartRate,
+                  steps: latestHealth.steps,
+                  energyLevel: latestHealth.energyLevel,
+                }
+              : null,
+          },
+        }),
+      });
+
+      if (!resp.ok) {
+        const text = await resp.text();
+        throw new Error(`Assistant request failed (${resp.status}): ${text}`);
+      }
+      const data = await resp.json();
+      const assistantMsg: AssistantMessage = {
+        id: `msg_a_${Date.now()}`,
+        role: 'assistant',
+        text: data.reply || 'Plan generated.',
+        createdAt: data.generatedAt || new Date().toISOString(),
+        mode: data.mode === 'gemini' ? 'gemini' : 'orchestrator_engine',
+        skillLabel: data.activeSkillSlug || selectedSkill?.slug || 'personal-os-orchestrator',
+        proposedActions: Array.isArray(data.proposedActions) ? data.proposedActions : [],
+      };
+      setAssistantMessages((prev) => [...prev, assistantMsg]);
+    } catch (err) {
+      setAlertMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRunningAssistant(false);
+    }
+  }
+
+  function handleRequestExecuteAction(action: ProposedAction) {
+    const slot: AccountSlot = action.slot || 1;
+    const acc = accounts.find((a) => a.slot === slot);
+    const slotDesc = `Slot ${slot} (${slotLabels[slot]}${acc ? ` • ${acc.email}` : ''})`;
+
+    if (action.kind === 'create_reminder') {
+      setPendingConfirm({
+        actionLabel: 'Save Personal OS Reminder',
+        targetAccount: user?.email || 'Personal OS Reminders',
+        targetTitle: action.payload.title || action.label,
+        affectedCount: 1,
+        details: action.reason,
+        confirmText: 'Save Reminder',
+        onConfirm: async () => {
+          const activeUser = await ensureSignedIn();
+          if (!activeUser) return;
+          const nowIso = new Date().toISOString();
+          await addDoc(collection(db, 'reminders'), {
+            ownerId: activeUser.uid,
+            title: (action.payload.title || action.label).slice(0, 240),
+            category: action.payload.category || 'goal',
+            dueAt: action.payload.dueAt || '',
+            priority: action.payload.priority || 'high',
+            completed: false,
+            linkedGoalId: action.payload.linkedGoalId || '',
+            notes: (action.payload.notes || action.reason).slice(0, 1000),
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          });
+          setExecutedActionIds((prev) => ({ ...prev, [action.id]: true }));
+          setStatusMessage('Reminder created from AI Assistant.');
+        },
+      });
+      return;
+    }
+
+    if (action.kind === 'create_calendar_event') {
+      const startIso = action.payload.startIso || new Date(Date.now() + 30 * 60_000).toISOString();
+      const endIso = action.payload.endIso || new Date(Date.parse(startIso) + 45 * 60_000).toISOString();
+      setPendingConfirm({
+        actionLabel: 'Book Calendar Event',
+        targetAccount: slotDesc,
+        targetTitle: action.payload.summary || action.label,
+        affectedCount: 1,
+        details: `${formatTimeShort(startIso)} → ${formatTimeShort(endIso)}. ${action.reason}`,
+        confirmText: 'Create Event',
+        onConfirm: async () => {
+          await createCalendarEvent(slot, {
+            summary: action.payload.summary || action.label,
+            startIso,
+            endIso,
+            description: action.payload.description || action.reason,
+          });
+          setExecutedActionIds((prev) => ({ ...prev, [action.id]: true }));
+          setStatusMessage(`Calendar event created in Slot ${slot}.`);
+        },
+      });
+      return;
+    }
+
+    if (action.kind === 'create_google_task') {
+      setPendingConfirm({
+        actionLabel: 'Add Google Task',
+        targetAccount: slotDesc,
+        targetTitle: action.payload.title || action.label,
+        affectedCount: 1,
+        details: action.reason,
+        confirmText: 'Create Task',
+        onConfirm: async () => {
+          await createGoogleTask(slot, {
+            title: action.payload.title || action.label,
+            notes: action.payload.notes || action.reason,
+          });
+          setExecutedActionIds((prev) => ({ ...prev, [action.id]: true }));
+          setStatusMessage(`Google Task added to Slot ${slot}.`);
+        },
+      });
+      return;
+    }
+
+    if (action.kind === 'create_gmail_draft') {
+      setPendingConfirm({
+        actionLabel: 'Save Safe Gmail Draft (Does NOT Send)',
+        targetAccount: slotDesc,
+        targetTitle: action.payload.subject || action.label,
+        affectedCount: 1,
+        details: `Recipient: ${action.payload.to || '(fill in inside Gmail Drafts)'}. Saves as a draft only for your manual review.`,
+        confirmText: 'Save Draft',
+        onConfirm: async () => {
+          await createGmailDraft(slot, {
+            to: action.payload.to || '',
+            subject: action.payload.subject || action.label,
+            body: action.payload.body || '',
+          });
+          setExecutedActionIds((prev) => ({ ...prev, [action.id]: true }));
+          setStatusMessage(`Safe Gmail draft saved in Slot ${slot}. Open Gmail Drafts to review & send.`);
+        },
+      });
+    }
+  }
+
+  function handleQuickBookWindow(win: FreeTimeWindow, mode: 'goal' | 'workout', slot: AccountSlot) {
+    const startMs = Date.parse(win.startIso);
+    const maxMin = Math.min(win.durationMinutes, mode === 'goal' ? 60 : coachingPlan?.workoutRecommendation.durationMinutes || 40);
+    const endIso = new Date(startMs + maxMin * 60_000).toISOString();
+    const topGoal = activeGoals[0];
+    const summary =
+      mode === 'goal'
+        ? topGoal
+          ? `Deep Work: ${topGoal.title}`
+          : 'Deep Work: Future Goal Block'
+        : `Fitness: ${coachingPlan?.workoutRecommendation.title || 'Zone 2 Training'}`;
+    const description =
+      mode === 'goal'
+        ? topGoal?.nextAction
+          ? `Next action: ${topGoal.nextAction}`
+          : 'Goal-aligned deep work booked in a 3-account conflict-free window.'
+        : coachingPlan?.workoutRecommendation.reason || 'Recovery-aligned workout session.';
+
+    handleRequestExecuteAction({
+      id: `quick_${mode}_${win.id}_${slot}`,
+      kind: 'create_calendar_event',
+      label: summary,
+      reason: `Books ${maxMin} minutes inside your conflict-free slot (${win.timeRangeLabel}).`,
+      slot,
+      payload: { summary, startIso: win.startIso, endIso, description },
+    });
+  }
+
+  function handleRequestSaveDraft(
+    slot: AccountSlot,
+    payload: { to: string; subject: string; body: string }
+  ) {
+    handleRequestExecuteAction({
+      id: `manual_draft_${Date.now()}`,
+      kind: 'create_gmail_draft',
+      label: payload.subject,
+      reason: 'Saves directly to your Gmail Drafts folder so you can review before sending.',
+      slot,
+      payload,
+    });
+  }
+
+  function handleLaunchSkillInAssistant(skill: PortableSkill) {
+    setSelectedSkillId(skill.id);
+    setActiveTab('assistant');
+    setStatusMessage(`Loaded "${skill.title}" in AI Assistant — pick a playbook or ask a question.`);
+  }
+
+  const handleRefreshAutomationEvents = useCallback(async () => {
+    const activeUser = auth.currentUser;
+    if (!activeUser) return;
+    setLoadingAutomationEvents(true);
+    try {
+      const idToken = await activeUser.getIdToken();
+      const resp = await fetch('/api/integrations/events/log', {
+        headers: { Authorization: `Bearer ${idToken}` },
+      });
+      if (resp.ok) {
+        const data = await resp.json();
+        if (Array.isArray(data.events)) {
+          setAutomationEvents(data.events as AutomationEventLog[]);
+        }
+      }
+    } catch {
+      // Non-blocking
+    } finally {
+      setLoadingAutomationEvents(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (activeTab === 'automations' && user) {
+      void handleRefreshAutomationEvents();
+    }
+  }, [activeTab, user, handleRefreshAutomationEvents]);
+
+  async function handleSimulateAutomationEvent(payload: {
+    source: string;
+    eventType: string;
+    title: string;
+    priority: PriorityLevel;
+    accountSlot: AccountSlot;
+    notes: string;
+  }) {
+    setAlertMessage(null);
+    const activeUser = await ensureSignedIn();
+    if (!activeUser) return;
+    setSimulatingAutomationEvent(true);
+    try {
+      const idToken = await activeUser.getIdToken();
+      const resp = await fetch('/api/integrations/events/simulate', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify(payload),
+      });
+      if (!resp.ok) {
+        const text = await resp.text();
+        throw new Error(`Webhook test failed (${resp.status}): ${text}`);
+      }
+      const data = await resp.json();
+      if (data.event) {
+        setAutomationEvents((prev) => [data.event as AutomationEventLog, ...prev].slice(0, 15));
+      }
+      setStatusMessage(`Received test webhook signal from ${payload.source}.`);
+    } catch (err) {
+      setAlertMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSimulatingAutomationEvent(false);
+    }
+  }
+
+  function handleConvertAutomationEventToReminder(ev: AutomationEventLog) {
+    handleRequestExecuteAction({
+      id: `evt_rem_${ev.id}`,
+      kind: 'create_reminder',
+      label: ev.title,
+      reason: `From ${ev.source} (${ev.eventType})${ev.notes ? `: ${ev.notes}` : ''}`,
+      payload: {
+        title: ev.title,
+        category: ev.eventType === 'goal_checkin' ? 'goal' : ev.accountSlot === 2 ? 'work' : 'personal',
+        priority: ev.priority,
+        notes: `[${ev.source}] ${ev.notes || ev.eventType}`,
+      },
+    });
+  }
+
+  return (
+    <div className="flex min-h-screen flex-col bg-slate-950 text-slate-100 md:flex-row">
+      {/* Sidebar */}
+      <aside className="flex w-full shrink-0 flex-col border-b border-slate-800/80 bg-slate-950/90 md:w-64 md:border-r md:border-b-0">
+        <div className="flex items-center justify-between px-5 py-4 md:py-6">
+          <div className="flex items-center gap-3">
+            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-sky-500 to-indigo-600 shadow-lg shadow-sky-500/20">
+              <Sparkles className="h-5 w-5 text-white" />
+            </div>
+            <div>
+              <p className="text-sm font-bold tracking-tight text-white">Personal OS</p>
+              <p className="text-[11px] text-slate-400">Unified Command Center</p>
+            </div>
+          </div>
+        </div>
+
+        <nav className="scrollbar-none flex gap-1 overflow-x-auto px-3 pb-3 md:flex-1 md:flex-col md:overflow-visible">
+          {NAV_ITEMS.map(({ id, label, icon: Icon }) => {
+            const active = activeTab === id;
+            return (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setActiveTab(id)}
+                className={`flex shrink-0 cursor-pointer items-center gap-2.5 rounded-xl px-3.5 py-2.5 text-sm font-medium transition ${
+                  active
+                    ? 'bg-sky-500/15 text-sky-300 ring-1 ring-sky-500/30'
+                    : 'text-slate-400 hover:bg-slate-900 hover:text-slate-100'
+                }`}
+              >
+                <Icon className="h-4 w-4 shrink-0" />
+                <span>{label}</span>
+              </button>
+            );
+          })}
+        </nav>
+
+        <div className="border-t border-slate-800/80 p-4">
+          {authReady && user ? (
+            <div className="space-y-3">
+              <div className="flex items-center gap-2.5">
+                {user.photoURL ? (
+                  <img
+                    src={user.photoURL}
+                    alt=""
+                    className="h-8 w-8 rounded-full border border-slate-700"
+                  />
+                ) : (
+                  <div className="flex h-8 w-8 items-center justify-center rounded-full bg-slate-800 text-xs font-semibold text-sky-300">
+                    {(user.displayName || user.email || 'U')[0].toUpperCase()}
+                  </div>
+                )}
+                <div className="min-w-0">
+                  <p className="truncate text-xs font-semibold text-white">
+                    {user.displayName || 'Signed in'}
+                  </p>
+                  <p className="truncate text-[11px] text-slate-400">{user.email}</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={handleSignOut}
+                className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-lg border border-slate-800 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-300 transition hover:bg-slate-800 hover:text-white"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+                <span>Sign Out</span>
+              </button>
+            </div>
+          ) : (
+            <div className="space-y-2">
+              <GoogleAuthorizeButton
+                label="Sign in with Google"
+                onClick={() => void ensureSignedIn()}
+                className="w-full"
+              />
+              {showBrowserSignInLink && (
+                <a
+                  href={standaloneUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="flex items-center justify-center gap-1.5 text-xs font-medium text-sky-400 hover:text-sky-300"
+                >
+                  <span>Open in Browser to Sign In</span>
+                  <ExternalLink className="h-3 w-3" />
+                </a>
+              )}
+            </div>
+          )}
+        </div>
+      </aside>
+
+      {/* Main Content */}
+      <main className="flex-1 overflow-y-auto p-5 md:p-8">
+        <div className="mx-auto max-w-6xl space-y-6">
+          {/* Status / Alert Banners */}
+          {alertMessage && (
+            <div
+              role="alert"
+              className="flex items-start justify-between gap-4 rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-sm text-rose-200"
+            >
+              <div className="flex items-start gap-2.5">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+                <span>{alertMessage}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAlertMessage(null)}
+                className="text-xs font-medium text-rose-300 hover:text-white"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+
+          {statusMessage && !alertMessage && (
+            <div
+              role="status"
+              className="flex items-center justify-between gap-4 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-2.5 text-xs font-medium text-emerald-200"
+            >
+              <span>{statusMessage}</span>
+              <button
+                type="button"
+                onClick={() => setStatusMessage(null)}
+                className="text-emerald-300 hover:text-white"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+
+          {!user && authReady && (
+            <div className="flex flex-col justify-between gap-4 rounded-2xl border border-sky-500/30 bg-gradient-to-r from-sky-500/10 via-slate-900 to-indigo-500/10 p-5 sm:flex-row sm:items-center">
+              <div>
+                <h1 className="text-lg font-semibold text-white">
+                  Orchestrate your accounts, schedule, fitness & goals in one view
+                </h1>
+                <p className="mt-1 text-sm text-slate-300">
+                  Explore the command center below. Sign in with Google whenever you are ready to save reminders, goals, health logs, or connect your 3 accounts.
+                </p>
+              </div>
+              <div className="flex flex-col items-start gap-2 sm:items-end">
+                <GoogleAuthorizeButton
+                  label="Sign in with Google"
+                  onClick={() => void ensureSignedIn()}
+                />
+                {showBrowserSignInLink && (
+                  <a
+                    href={standaloneUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 text-xs font-medium text-sky-400 hover:underline"
+                  >
+                    Open in Browser to Sign In <ExternalLink className="h-3 w-3" />
+                  </a>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* TAB 1: COMMAND CENTER */}
+          {activeTab === 'command' && (
+            <div className="space-y-6">
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div>
+                  <h2 className="text-2xl font-bold tracking-tight text-white">Command Center</h2>
+                  <p className="text-sm text-slate-400">
+                    Real-time snapshot across your schedule, reminders, recovery, and goals.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('assistant')}
+                    className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-sky-500/40 bg-sky-500/15 px-4 py-2.5 text-sm font-semibold text-sky-200 transition hover:bg-sky-500/25"
+                  >
+                    <Bot className="h-4 w-4" aria-hidden="true" />
+                    <span>Open AI Assistant</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleGenerateCoachingPlan}
+                    disabled={generatingPlan}
+                    className="inline-flex cursor-pointer items-center gap-2 rounded-xl bg-gradient-to-r from-sky-500 to-indigo-600 px-4 py-2.5 text-sm font-semibold text-white shadow-lg shadow-sky-500/20 transition hover:brightness-110 disabled:opacity-60"
+                  >
+                    <Sparkles className="h-4 w-4" aria-hidden="true" />
+                    <span>{generatingPlan ? 'Building Plan...' : 'Generate Coaching Plan'}</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* KPI Grid */}
+              <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
+                <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4">
+                  <p className="text-xs font-medium text-slate-400">Synced Accounts</p>
+                  <p className="mt-2 text-2xl font-bold text-white">{accounts.length} / 3</p>
+                  <p className="mt-1 text-xs text-slate-400">
+                    {highPriorityEmails.length} priority email(s)
+                  </p>
+                </div>
+                <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4">
+                  <p className="text-xs font-medium text-slate-400">Upcoming Schedule</p>
+                  <p className="mt-2 text-2xl font-bold text-white">{upcomingEvents.length}</p>
+                  <p
+                    className={`mt-1 text-xs font-medium ${
+                      conflicts.length > 0 ? 'text-rose-400' : 'text-emerald-400'
+                    }`}
+                  >
+                    {conflicts.length > 0
+                      ? `${conflicts.length} conflict(s) detected`
+                      : 'No overlaps'}
+                  </p>
+                </div>
+                <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4">
+                  <p className="text-xs font-medium text-slate-400">Readiness Score</p>
+                  <p className="mt-2 text-2xl font-bold text-white">
+                    {coachingPlan?.readinessScore ?? liveReadiness ?? '—'}
+                    {(coachingPlan?.readinessScore ?? liveReadiness) !== null ? '/100' : ''}
+                  </p>
+                  <p className="mt-1 text-xs text-slate-400">
+                    {latestHealth
+                      ? `${latestHealth.sleepHours}h sleep • ${latestHealth.restingHeartRate} bpm`
+                      : 'Log health metrics'}
+                  </p>
+                </div>
+                <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4">
+                  <p className="text-xs font-medium text-slate-400">Active Focus</p>
+                  <p className="mt-2 text-2xl font-bold text-white">{openReminders.length}</p>
+                  <p className="mt-1 text-xs text-slate-400">
+                    open reminder(s) • {activeGoals.length} goal(s)
+                  </p>
+                </div>
+              </div>
+
+              {/* Conflict Alert */}
+              {conflicts.length > 0 && (
+                <div
+                  role="alert"
+                  className="rounded-2xl border border-rose-500/40 bg-rose-500/10 p-4"
+                >
+                  <div className="flex items-center gap-2 text-sm font-semibold text-rose-300">
+                    <AlertTriangle className="h-4 w-4" />
+                    <span>Cross-Account Schedule Conflicts ({conflicts.length})</span>
+                  </div>
+                  <ul className="mt-3 space-y-2 text-xs text-rose-100">
+                    {conflicts.map((c) => (
+                      <li
+                        key={c.id}
+                        className="rounded-lg border border-rose-500/20 bg-slate-950/60 px-3 py-2"
+                      >
+                        <strong>{c.eventA.accountLabel}:</strong> {c.eventA.title} overlaps with{' '}
+                        <strong>{c.eventB.accountLabel}:</strong> {c.eventB.title} (
+                        {formatTimeShort(c.overlapStart)})
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {/* Coaching Plan Output */}
+              {coachingPlan && (
+                <div className="rounded-2xl border border-indigo-500/30 bg-gradient-to-br from-indigo-950/40 via-slate-900 to-slate-900 p-6">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <h3 className="flex items-center gap-2 text-base font-semibold text-white">
+                        <Flame className="h-4 w-4 text-amber-400" />
+                        Today’s Coaching & Orchestration Plan
+                      </h3>
+                      <p className="mt-1 text-sm text-slate-300">{coachingPlan.coachSummary}</p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {coachingPlan.coachMode && (
+                        <span className="rounded-full border border-indigo-500/30 bg-indigo-500/15 px-3 py-1 text-xs font-semibold text-indigo-200">
+                          {coachingPlan.coachMode === 'gemini' ? 'AI Coach' : 'Baseline Coach'}
+                        </span>
+                      )}
+                      <span className="rounded-full border border-sky-500/30 bg-sky-500/15 px-3 py-1 text-xs font-semibold uppercase tracking-wide text-sky-300">
+                        {coachingPlan.readinessBand} • {coachingPlan.calendarLoad} load
+                      </span>
+                    </div>
+                  </div>
+                  {coachingPlan.fallbackReason && (
+                    <p className="mt-2 text-xs text-amber-300">{coachingPlan.fallbackReason}</p>
+                  )}
+
+                  <div className="mt-5 grid gap-4 md:grid-cols-2">
+                    <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-4">
+                      <p className="text-xs font-semibold uppercase tracking-wider text-emerald-400">
+                        Recommended Workout
+                      </p>
+                      <p className="mt-1.5 text-sm font-semibold text-white">
+                        {coachingPlan.workoutRecommendation.title}
+                      </p>
+                      <p className="mt-1 text-xs text-slate-300">
+                        {coachingPlan.workoutRecommendation.intensity} •{' '}
+                        {coachingPlan.workoutRecommendation.durationMinutes} min
+                      </p>
+                      <p className="mt-2 text-xs text-slate-400">
+                        {coachingPlan.workoutRecommendation.reason}
+                      </p>
+                    </div>
+                    <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-4">
+                      <p className="text-xs font-semibold uppercase tracking-wider text-sky-400">
+                        Focus Blocks
+                      </p>
+                      <ul className="mt-2 space-y-2 text-xs">
+                        {coachingPlan.focusBlocks.map((b) => (
+                          <li key={b.window}>
+                            <span className="font-semibold text-white">{b.window}:</span>{' '}
+                            <span className="text-slate-200">{b.focus}</span>
+                            <p className="text-slate-400">{b.why}</p>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Quick Add Reminder + Top Goals */}
+              <div className="grid gap-6 lg:grid-cols-2">
+                <form
+                  onSubmit={handleAddReminder}
+                  className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5"
+                >
+                  <h3 className="text-sm font-semibold text-white">Quick Reminder</h3>
+                  <div className="mt-3 flex gap-2">
+                    <input
+                      type="text"
+                      value={remTitle}
+                      onChange={(e) => setRemTitle(e.target.value)}
+                      placeholder="e.g., Review Q1 roadmap, 45-min Zone 2 run..."
+                      maxLength={240}
+                      className="flex-1 rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2 text-sm text-white placeholder-slate-500 focus:border-sky-500 focus:outline-none"
+                    />
+                    <button
+                      type="submit"
+                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-sky-500 px-4 py-2 text-sm font-semibold text-slate-950 transition hover:bg-sky-400"
+                    >
+                      <Plus className="h-4 w-4" /> Add
+                    </button>
+                  </div>
+                  <div className="mt-4 space-y-2">
+                    {openReminders.slice(0, 4).map((r) => (
+                      <div
+                        key={r.id}
+                        className="flex items-center justify-between gap-3 rounded-xl border border-slate-800/80 bg-slate-950/60 px-3 py-2 text-sm"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => void handleToggleReminder(r)}
+                          className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 text-left"
+                        >
+                          <Circle className="h-4 w-4 shrink-0 text-slate-500" />
+                          <span className="truncate text-slate-200">{r.title}</span>
+                        </button>
+                        <span
+                          className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase ${priorityBadge(
+                            r.priority
+                          )}`}
+                        >
+                          {r.priority}
+                        </span>
+                      </div>
+                    ))}
+                    {openReminders.length === 0 && (
+                      <p className="text-xs text-slate-500">No open reminders yet.</p>
+                    )}
+                  </div>
+                </form>
+
+                <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5">
+                  <div className="flex items-center justify-between">
+                    <h3 className="text-sm font-semibold text-white">Top Active Goals</h3>
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('goals')}
+                      className="cursor-pointer text-xs font-medium text-sky-400 hover:text-sky-300"
+                    >
+                      Manage
+                    </button>
+                  </div>
+                  <div className="mt-4 space-y-3">
+                    {activeGoals.slice(0, 4).map((g) => (
+                      <div key={g.id} className="space-y-1.5">
+                        <div className="flex items-center justify-between text-xs">
+                          <span className="font-medium text-slate-200">{g.title}</span>
+                          <span className="text-sky-300">{g.progress}%</span>
+                        </div>
+                        <div className="h-2 overflow-hidden rounded-full bg-slate-800">
+                          <div
+                            className="h-full rounded-full bg-gradient-to-r from-sky-500 to-indigo-500 transition-all"
+                            style={{ width: `${g.progress}%` }}
+                          />
+                        </div>
+                      </div>
+                    ))}
+                    {activeGoals.length === 0 && (
+                      <p className="text-xs text-slate-500">
+                        Add your career, fitness, and learning goals to align every daily block.
+                      </p>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* TAB 2: 3-ACCOUNT WORKSPACE HUB */}
+          {activeTab === 'workspace' && (
+            <div className="space-y-6">
+              <div>
+                <h2 className="text-2xl font-bold tracking-tight text-white">3-Account Hub</h2>
+                <p className="text-sm text-slate-400">
+                  Connect all three Google accounts with in-memory session tokens to unify Gmail, Calendar, Meet, Drive, and Tasks.
+                </p>
+              </div>
+
+              {!isClientIdConfigured() && (
+                <div
+                  role="alert"
+                  className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-4 text-xs leading-relaxed text-amber-200"
+                >
+                  <p className="font-semibold text-amber-300">
+                    Google OAuth Web Client ID Required for Live Sync
+                  </p>
+                  <p className="mt-1">
+                    Add your Web Client ID to <code className="rounded bg-slate-900 px-1">.env</code> as{' '}
+                    <code className="rounded bg-slate-900 px-1">VITE_GOOGLE_CLIENT_ID</code>, register your 3 Gmail accounts as Test Users, rebuild, and redeploy. Full step-by-step instructions are in{' '}
+                    <code className="rounded bg-slate-900 px-1">ORCHESTRATION_GUIDE.md</code>.
+                  </p>
+                </div>
+              )}
+
+              {/* 3 Account Slot Cards */}
+              <div className="grid gap-4 md:grid-cols-3">
+                {([1, 2, 3] as AccountSlot[]).map((slot) => {
+                  const saved = accounts.find((a) => a.slot === slot);
+                  const live = connectedSlots[slot];
+                  return (
+                    <div
+                      key={slot}
+                      className="flex flex-col justify-between gap-4 rounded-2xl border border-slate-800 bg-slate-900/70 p-5"
+                    >
+                      <div className="space-y-3">
+                        <div className="flex items-center justify-between">
+                          <span className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                            Slot {slot}
+                          </span>
+                          <span
+                            className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                              live
+                                ? 'bg-emerald-500/15 text-emerald-300'
+                                : 'bg-slate-800 text-slate-400'
+                            }`}
+                          >
+                            <ShieldCheck className="h-3 w-3" />
+                            {live ? 'Live Session' : 'Disconnected'}
+                          </span>
+                        </div>
+
+                        <input
+                          type="text"
+                          value={slotLabels[slot]}
+                          onChange={(e) =>
+                            setSlotLabels((prev) => ({ ...prev, [slot]: e.target.value }))
+                          }
+                          maxLength={60}
+                          aria-label={`Label for account slot ${slot}`}
+                          className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-sm font-semibold text-white focus:border-sky-500 focus:outline-none"
+                        />
+
+                        <p className="truncate text-xs text-slate-400">
+                          {saved ? saved.email : 'No account synced yet'}
+                        </p>
+
+                        {saved && (
+                          <div className="grid grid-cols-3 gap-2 rounded-xl border border-slate-800/80 bg-slate-950/60 p-2.5 text-center">
+                            <div>
+                              <p className="text-sm font-bold text-white">{saved.unreadCount}</p>
+                              <p className="text-[10px] text-slate-400">Unread</p>
+                            </div>
+                            <div>
+                              <p className="text-sm font-bold text-white">
+                                {saved.upcomingEventsCount}
+                              </p>
+                              <p className="text-[10px] text-slate-400">Events</p>
+                            </div>
+                            <div>
+                              <p className="text-sm font-bold text-white">
+                                {saved.recentFilesCount}
+                              </p>
+                              <p className="text-[10px] text-slate-400">Files</p>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="space-y-2">
+                        <GoogleAuthorizeButton
+                          label={
+                            syncingSlot === slot
+                              ? 'Syncing...'
+                              : saved
+                                ? 'Sync Again'
+                                : `Connect Slot ${slot}`
+                          }
+                          disabled={syncingSlot !== null}
+                          onClick={() => void handleConnectAndSyncSlot(slot, !live)}
+                          className="w-full"
+                        />
+                        {live && (
+                          <div className="flex items-center justify-between text-[11px]">
+                            <button
+                              type="button"
+                              onClick={() => void handleConnectAndSyncSlot(slot, true)}
+                              className="inline-flex cursor-pointer items-center gap-1 text-sky-400 hover:underline"
+                            >
+                              <RefreshCw className="h-3 w-3" /> Switch Account
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDisconnectSlot(slot)}
+                              className="cursor-pointer text-slate-400 hover:text-rose-300"
+                            >
+                              Clear Token
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Connection Diagnostics */}
+              <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h3 className="text-sm font-semibold text-white">Connection Diagnostics</h3>
+                    <p className="text-xs text-slate-400">
+                      Quick check when linking your 3 Google accounts (Gmail, Calendar, Drive, Tasks).
+                    </p>
+                  </div>
+                  <span
+                    className={`rounded-full px-2.5 py-1 text-[11px] font-semibold ${
+                      isClientIdConfigured()
+                        ? 'bg-emerald-500/15 text-emerald-300'
+                        : 'bg-amber-500/15 text-amber-300'
+                    }`}
+                  >
+                    {isClientIdConfigured() ? 'Client ID Ready' : 'Client ID Missing'}
+                  </span>
+                </div>
+
+                <div className="mt-4 grid gap-3 md:grid-cols-2">
+                  <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3 text-xs">
+                    <p className="text-slate-400">Current Origin (add to Authorized JavaScript origins)</p>
+                    <div className="mt-1.5 flex items-center justify-between gap-2">
+                      <code className="truncate font-mono text-sky-300">
+                        {window.location.origin}
+                      </code>
+                      <button
+                        type="button"
+                        onClick={() => void copyWithFeedback('origin', window.location.origin)}
+                        className="shrink-0 cursor-pointer rounded-md border border-slate-700 px-2 py-1 text-[10px] font-medium text-slate-200 hover:bg-slate-800"
+                      >
+                        {copiedKey === 'origin' ? 'Copied' : 'Copy'}
+                      </button>
+                    </div>
+                  </div>
+                  <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3 text-xs">
+                    <p className="text-slate-400">Active OAuth Web Client ID</p>
+                    <code className="mt-1.5 block truncate font-mono text-slate-200">
+                      {resolveClientId() || 'Not configured'}
+                    </code>
+                  </div>
+                </div>
+
+                <details className="mt-3 rounded-xl border border-slate-800/80 bg-slate-950/40 px-3.5 py-2.5 text-[11px] text-slate-300">
+                  <summary className="cursor-pointer select-none font-medium text-slate-400 hover:text-slate-200">
+                    Troubleshooting reference (expand only if you see an error during sign-in)
+                  </summary>
+                  <div className="mt-3 grid gap-2 md:grid-cols-3">
+                    <div className="rounded-lg border border-slate-800/80 bg-slate-950/70 p-2.5">
+                      <p className="font-semibold text-slate-200">If you see Error 400: origin_mismatch</p>
+                      <p className="mt-1 text-slate-400">
+                        Paste the exact Current Origin above into Google Auth Platform → Clients → Authorized JavaScript origins.
+                      </p>
+                    </div>
+                    <div className="rounded-lg border border-slate-800/80 bg-slate-950/70 p-2.5">
+                      <p className="font-semibold text-slate-200">If you see Error 403: access_denied</p>
+                      <p className="mt-1 text-slate-400">
+                        Add all 3 Gmail accounts under Google Auth Platform → Audience → Test users.
+                      </p>
+                    </div>
+                    <div className="rounded-lg border border-slate-800/80 bg-slate-950/70 p-2.5">
+                      <p className="font-semibold text-slate-200">If you see 403 API not enabled</p>
+                      <p className="mt-1 text-slate-400">
+                        Enable Gmail, Google Calendar, Google Drive, and Google Tasks APIs in your OAuth project.
+                      </p>
+                    </div>
+                  </div>
+                </details>
+
+                <p className="mt-3 text-[11px] text-slate-500">
+                  Requested scopes ({SCOPES.length}): {SCOPES.map((s) => s.split('/').pop()).join(', ')}
+                </p>
+              </div>
+
+              {/* Guarded Create Actions */}
+              <div className="grid gap-4 md:grid-cols-2">
+                <form
+                  onSubmit={requestCreateCalendarEvent}
+                  className="space-y-3 rounded-2xl border border-slate-800 bg-slate-900/70 p-5"
+                >
+                  <h3 className="text-sm font-semibold text-white">
+                    New Calendar Event (Confirmation Required)
+                  </h3>
+                  <div className="grid grid-cols-2 gap-2">
+                    <select
+                      value={newCalSlot}
+                      onChange={(e) => setNewCalSlot(Number(e.target.value) as AccountSlot)}
+                      className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                    >
+                      <option value={1}>Slot 1: {slotLabels[1]}</option>
+                      <option value={2}>Slot 2: {slotLabels[2]}</option>
+                      <option value={3}>Slot 3: {slotLabels[3]}</option>
+                    </select>
+                    <input
+                      type="number"
+                      min={15}
+                      max={480}
+                      value={newCalDuration}
+                      onChange={(e) => setNewCalDuration(e.target.value)}
+                      placeholder="Minutes"
+                      className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                    />
+                  </div>
+                  <input
+                    type="text"
+                    value={newCalTitle}
+                    onChange={(e) => setNewCalTitle(e.target.value)}
+                    placeholder="Event title (e.g., Deep Work Block)"
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white placeholder-slate-500"
+                  />
+                  <div className="flex gap-2">
+                    <input
+                      type="datetime-local"
+                      value={newCalStart}
+                      onChange={(e) => setNewCalStart(e.target.value)}
+                      className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                    />
+                    <button
+                      type="submit"
+                      className="cursor-pointer rounded-lg bg-indigo-500 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-400"
+                    >
+                      Schedule
+                    </button>
+                  </div>
+                </form>
+
+                <form
+                  onSubmit={requestCreateGoogleTask}
+                  className="space-y-3 rounded-2xl border border-slate-800 bg-slate-900/70 p-5"
+                >
+                  <h3 className="text-sm font-semibold text-white">
+                    New Google Task (Confirmation Required)
+                  </h3>
+                  <select
+                    value={newTaskSlot}
+                    onChange={(e) => setNewTaskSlot(Number(e.target.value) as AccountSlot)}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                  >
+                    <option value={1}>Slot 1: {slotLabels[1]}</option>
+                    <option value={2}>Slot 2: {slotLabels[2]}</option>
+                    <option value={3}>Slot 3: {slotLabels[3]}</option>
+                  </select>
+                  <input
+                    type="text"
+                    value={newTaskTitle}
+                    onChange={(e) => setNewTaskTitle(e.target.value)}
+                    placeholder="Task title (e.g., Reply to client proposal)"
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white placeholder-slate-500"
+                  />
+                  <button
+                    type="submit"
+                    className="cursor-pointer rounded-lg bg-violet-500 px-4 py-2 text-xs font-semibold text-white hover:bg-violet-400"
+                  >
+                    Add Task
+                  </button>
+                </form>
+              </div>
+
+              {/* Unified Feed */}
+              <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <h3 className="text-sm font-semibold text-white">
+                    Unified Activity Feed ({filteredItems.length})
+                  </h3>
+                  <div className="flex flex-wrap gap-2">
+                    <select
+                      value={filterSlot}
+                      onChange={(e) => setFilterSlot(Number(e.target.value) as 0 | AccountSlot)}
+                      className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200"
+                    >
+                      <option value={0}>All Accounts</option>
+                      <option value={1}>Slot 1: {slotLabels[1]}</option>
+                      <option value={2}>Slot 2: {slotLabels[2]}</option>
+                      <option value={3}>Slot 3: {slotLabels[3]}</option>
+                    </select>
+                    <select
+                      value={filterKind}
+                      onChange={(e) =>
+                        setFilterKind(e.target.value as 'all' | WorkspaceItemKind)
+                      }
+                      className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200"
+                    >
+                      <option value="all">All Types</option>
+                      <option value="email">Emails</option>
+                      <option value="meet">Google Meet</option>
+                      <option value="event">Calendar</option>
+                      <option value="drive">Drive</option>
+                      <option value="task">Tasks</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="mt-4 space-y-2">
+                  {filteredItems.map((item) => (
+                    <div
+                      key={item.id}
+                      className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800/80 bg-slate-950/60 p-3"
+                    >
+                      <div className="flex min-w-0 flex-1 items-start gap-3">
+                        <div className="mt-0.5">{kindIcon(item.kind)}</div>
+                        <div className="min-w-0">
+                          <p className="truncate text-sm font-medium text-white">{item.title}</p>
+                          <p className="truncate text-xs text-slate-400">
+                            <span className="font-semibold text-sky-300">{item.accountLabel}</span>{' '}
+                            • {item.subtitle || item.accountEmail}
+                            {item.eventTime ? ` • ${formatTimeShort(item.eventTime)}` : ''}
+                          </p>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        {item.meetLink && (
+                          <a
+                            href={item.meetLink}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 rounded-lg bg-emerald-500/20 px-2.5 py-1 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/30"
+                          >
+                            <Video className="h-3 w-3" /> Join Meet
+                          </a>
+                        )}
+                        {item.url && (
+                          <a
+                            href={item.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 rounded-lg border border-slate-700 px-2.5 py-1 text-xs text-slate-300 hover:bg-slate-800"
+                          >
+                            Open <ExternalLink className="h-3 w-3" />
+                          </a>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                  {filteredItems.length === 0 && (
+                    <p className="py-6 text-center text-xs text-slate-500">
+                      Connect one or more Google accounts above to populate your unified feed.
+                    </p>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* TAB 3: REMINDERS */}
+          {activeTab === 'reminders' && (
+            <div className="space-y-6">
+              <div>
+                <h2 className="text-2xl font-bold tracking-tight text-white">
+                  Reminders & Schedule
+                </h2>
+                <p className="text-sm text-slate-400">
+                  Capture daily commitments, prioritize them, and link actions to future goals.
+                </p>
+              </div>
+
+              <form
+                onSubmit={handleAddReminder}
+                className="grid gap-3 rounded-2xl border border-slate-800 bg-slate-900/70 p-5 md:grid-cols-2"
+              >
+                <input
+                  type="text"
+                  value={remTitle}
+                  onChange={(e) => setRemTitle(e.target.value)}
+                  placeholder="Reminder title..."
+                  maxLength={240}
+                  className="rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2 text-sm text-white placeholder-slate-500 md:col-span-2"
+                />
+                <select
+                  value={remCategory}
+                  onChange={(e) => setRemCategory(e.target.value as ReminderCategory)}
+                  className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                >
+                  <option value="work">Work</option>
+                  <option value="personal">Personal</option>
+                  <option value="health">Health & Fitness</option>
+                  <option value="goal">Future Goal</option>
+                </select>
+                <select
+                  value={remPriority}
+                  onChange={(e) => setRemPriority(e.target.value as PriorityLevel)}
+                  className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                >
+                  <option value="high">High Priority</option>
+                  <option value="medium">Medium Priority</option>
+                  <option value="low">Low Priority</option>
+                </select>
+                <input
+                  type="datetime-local"
+                  value={remDue}
+                  onChange={(e) => setRemDue(e.target.value)}
+                  className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                />
+                <select
+                  value={remGoalId}
+                  onChange={(e) => setRemGoalId(e.target.value)}
+                  className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                >
+                  <option value="">Link to Goal (optional)</option>
+                  {goals.map((g) => (
+                    <option key={g.id} value={g.id}>
+                      {g.title}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  type="text"
+                  value={remNotes}
+                  onChange={(e) => setRemNotes(e.target.value)}
+                  placeholder="Optional notes..."
+                  maxLength={1000}
+                  className="rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2 text-sm text-white placeholder-slate-500 md:col-span-2"
+                />
+                <button
+                  type="submit"
+                  className="inline-flex cursor-pointer items-center justify-center gap-2 rounded-xl bg-sky-500 px-4 py-2.5 text-sm font-semibold text-slate-950 hover:bg-sky-400 md:col-span-2"
+                >
+                  <Plus className="h-4 w-4" /> Save Reminder
+                </button>
+              </form>
+
+              <div className="space-y-2.5">
+                {reminders.map((r) => {
+                  const linked = goals.find((g) => g.id === r.linkedGoalId);
+                  return (
+                    <div
+                      key={r.id}
+                      className={`flex items-center justify-between gap-4 rounded-2xl border p-4 transition ${
+                        r.completed
+                          ? 'border-slate-800/50 bg-slate-900/30 opacity-65'
+                          : 'border-slate-800 bg-slate-900/70'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => void handleToggleReminder(r)}
+                        className="flex min-w-0 flex-1 cursor-pointer items-start gap-3 text-left"
+                      >
+                        {r.completed ? (
+                          <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0 text-emerald-400" />
+                        ) : (
+                          <Circle className="mt-0.5 h-5 w-5 shrink-0 text-slate-500" />
+                        )}
+                        <div className="min-w-0">
+                          <p
+                            className={`text-sm font-medium ${
+                              r.completed ? 'line-through text-slate-400' : 'text-white'
+                            }`}
+                          >
+                            {r.title}
+                          </p>
+                          <p className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-slate-400">
+                            <span className="capitalize">{r.category}</span>
+                            {r.dueAt && (
+                              <span className="inline-flex items-center gap-1">
+                                <Clock className="h-3 w-3" /> {formatTimeShort(r.dueAt)}
+                              </span>
+                            )}
+                            {linked && (
+                              <span className="text-sky-400">→ {linked.title}</span>
+                            )}
+                          </p>
+                          {r.notes && <p className="mt-1 text-xs text-slate-500">{r.notes}</p>}
+                        </div>
+                      </button>
+
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase ${priorityBadge(
+                            r.priority
+                          )}`}
+                        >
+                          {r.priority}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteReminder(r.id)}
+                          aria-label="Delete reminder"
+                          className="cursor-pointer rounded-lg p-1.5 text-slate-500 hover:bg-slate-800 hover:text-rose-400"
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+                {reminders.length === 0 && (
+                  <p className="rounded-2xl border border-dashed border-slate-800 py-10 text-center text-sm text-slate-500">
+                    No reminders saved yet. Add your first task above.
+                  </p>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* TAB 4: FITNESS COACH & NOTHING SMARTWATCH ANALYTICS */}
+          {activeTab === 'health' && (
+            <FitnessCoachHub
+              healthLogs={healthLogs}
+              healthContract={healthContract}
+              healthDate={healthDate}
+              healthSteps={healthSteps}
+              healthActiveMin={healthActiveMin}
+              healthRhr={healthRhr}
+              healthSleep={healthSleep}
+              healthWorkoutType={healthWorkoutType}
+              healthWorkoutMin={healthWorkoutMin}
+              healthEnergy={healthEnergy}
+              healthNotes={healthNotes}
+              onChangeDate={setHealthDate}
+              onChangeSteps={setHealthSteps}
+              onChangeActiveMin={setHealthActiveMin}
+              onChangeRhr={setHealthRhr}
+              onChangeSleep={setHealthSleep}
+              onChangeWorkoutType={setHealthWorkoutType}
+              onChangeWorkoutMin={setHealthWorkoutMin}
+              onChangeEnergy={setHealthEnergy}
+              onChangeNotes={setHealthNotes}
+              onSaveHealthLog={handleSaveHealthLog}
+              onBulkImportHealthLogs={handleBulkImportHealthLogs}
+              simulatingSync={simulatingSync}
+              lastSimulatedPayload={lastSimulatedPayload}
+              onSimulateWebhookSync={handleSimulateWebhookSync}
+              runningSelfTest={runningSelfTest}
+              selfTestResult={selfTestResult}
+              onRunSignatureSelfTest={handleRunSignatureSelfTest}
+              onCopyWithFeedback={copyWithFeedback}
+              copiedKey={copiedKey}
+              onNotify={(msg, isError) => {
+                if (isError) {
+                  setAlertMessage(msg);
+                } else {
+                  setAlertMessage(null);
+                  setStatusMessage(msg);
+                }
+              }}
+            />
+          )}
+
+          {/* TAB 5: FUTURE GOALS */}
+          {activeTab === 'goals' && (
+            <div className="space-y-6">
+              <div>
+                <h2 className="text-2xl font-bold tracking-tight text-white">Future Goals</h2>
+                <p className="text-sm text-slate-400">
+                  Keep long-term career, fitness, learning, and personal milestones front and center.
+                </p>
+              </div>
+
+              <form
+                onSubmit={handleAddGoal}
+                className="grid gap-3 rounded-2xl border border-slate-800 bg-slate-900/70 p-5 md:grid-cols-2"
+              >
+                <input
+                  type="text"
+                  value={goalTitle}
+                  onChange={(e) => setGoalTitle(e.target.value)}
+                  placeholder="Goal title (e.g., Master AI Agent Orchestration)"
+                  maxLength={240}
+                  className="rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2 text-sm text-white placeholder-slate-500 md:col-span-2"
+                />
+                <select
+                  value={goalDomain}
+                  onChange={(e) => setGoalDomain(e.target.value as GoalDomain)}
+                  className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                >
+                  <option value="career">Career</option>
+                  <option value="fitness">Fitness</option>
+                  <option value="learning">Learning</option>
+                  <option value="finance">Finance</option>
+                  <option value="personal">Personal</option>
+                </select>
+                <input
+                  type="date"
+                  value={goalTargetDate}
+                  onChange={(e) => setGoalTargetDate(e.target.value)}
+                  className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+                />
+                <input
+                  type="text"
+                  value={goalNextAction}
+                  onChange={(e) => setGoalNextAction(e.target.value)}
+                  placeholder="Immediate next concrete action..."
+                  maxLength={300}
+                  className="rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2 text-sm text-white placeholder-slate-500 md:col-span-2"
+                />
+                <button
+                  type="submit"
+                  className="inline-flex cursor-pointer items-center justify-center gap-2 rounded-xl bg-indigo-500 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-400 md:col-span-2"
+                >
+                  <Plus className="h-4 w-4" /> Add Goal
+                </button>
+              </form>
+
+              <div className="grid gap-4 md:grid-cols-2">
+                {goals.map((g) => (
+                  <div
+                    key={g.id}
+                    className="space-y-3 rounded-2xl border border-slate-800 bg-slate-900/70 p-5"
+                  >
+                    <div className="flex items-start justify-between gap-3">
+                      <div>
+                        <span className="inline-block rounded-full border border-indigo-500/30 bg-indigo-500/15 px-2 py-0.5 text-[10px] font-semibold uppercase text-indigo-300">
+                          {g.domain}
+                        </span>
+                        <h3 className="mt-2 text-base font-semibold text-white">{g.title}</h3>
+                        {g.targetDate && (
+                          <p className="text-xs text-slate-400">Target: {g.targetDate}</p>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteGoal(g.id)}
+                        aria-label="Delete goal"
+                        className="cursor-pointer rounded-lg p-1.5 text-slate-500 hover:bg-slate-800 hover:text-rose-400"
+                      >
+                        <Trash2 className="h-4 w-4" />
+                      </button>
+                    </div>
+                    {g.nextAction && (
+                      <p className="rounded-lg border border-slate-800/80 bg-slate-950/60 px-3 py-2 text-xs text-slate-300">
+                        <strong className="text-sky-300">Next Action:</strong> {g.nextAction}
+                      </p>
+                    )}
+                    <div className="space-y-1.5">
+                      <div className="flex justify-between text-xs">
+                        <span className="text-slate-400">Progress</span>
+                        <span className="font-semibold text-white">{g.progress}%</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={100}
+                        step={5}
+                        value={g.progress}
+                        onChange={(e) => void handleGoalProgress(g, Number(e.target.value))}
+                        aria-label={`Progress for ${g.title}`}
+                        className="w-full accent-sky-500"
+                      />
+                    </div>
+                  </div>
+                ))}
+                {goals.length === 0 && (
+                  <p className="rounded-2xl border border-dashed border-slate-800 py-10 text-center text-sm text-slate-500 md:col-span-2">
+                    No goals defined yet. Add your first career or fitness milestone above.
+                  </p>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* TAB 2: AI ASSISTANT & PROACTIVE ACTION ENGINE */}
+          {activeTab === 'assistant' && (
+            <AssistantHub
+              messages={assistantMessages}
+              running={runningAssistant}
+              skills={skills}
+              selectedSkillId={selectedSkillId}
+              onSelectSkillId={setSelectedSkillId}
+              onRunPrompt={handleRunAssistantPrompt}
+              onRequestExecuteAction={handleRequestExecuteAction}
+              executedActionIds={executedActionIds}
+              freeWindows={freeWindows}
+              accounts={accounts}
+              slotLabels={slotLabels}
+              connectedSlots={connectedSlots}
+              topGoal={activeGoals[0] || null}
+              onQuickBookWindow={handleQuickBookWindow}
+              onRequestSaveDraft={handleRequestSaveDraft}
+              autoSyncMinutes={autoSyncMinutes}
+              onChangeAutoSyncMinutes={setAutoSyncMinutes}
+              lastAutoSyncAt={lastAutoSyncAt}
+              autoSyncing={autoSyncing}
+              onSyncAllConnectedNow={silentSyncAllConnectedSlots}
+              notificationsEnabled={notificationsEnabled}
+              notificationPermission={notificationPermission}
+              onToggleNotifications={handleToggleNotifications}
+            />
+          )}
+
+          {/* TAB 7: AUTOMATIONS & WORKSPACE STUDIO FLOWS */}
+          {activeTab === 'automations' && (
+            <AutomationsHub
+              accounts={accounts}
+              slotLabels={slotLabels}
+              activeGoals={activeGoals}
+              skills={skills}
+              wakeTime={skillWakeTime}
+              workWindow={skillWorkWindow}
+              automationContract={automationContract}
+              automationEvents={automationEvents}
+              simulatingEvent={simulatingAutomationEvent}
+              loadingEvents={loadingAutomationEvents}
+              onSimulateEvent={handleSimulateAutomationEvent}
+              onRefreshEvents={handleRefreshAutomationEvents}
+              onConvertEventToReminder={handleConvertAutomationEventToReminder}
+              onCopyWithFeedback={copyWithFeedback}
+              copiedKey={copiedKey}
+            />
+          )}
+
+          {/* TAB 8: SKILL STUDIO */}
+          {activeTab === 'skill' && (
+            <SkillStudio
+              skills={skills}
+              accounts={accounts}
+              activeGoals={activeGoals}
+              slotLabels={slotLabels}
+              wakeTime={skillWakeTime}
+              workWindow={skillWorkWindow}
+              coachTone={skillCoachTone}
+              onChangeWakeTime={setSkillWakeTime}
+              onChangeWorkWindow={setSkillWorkWindow}
+              onChangeCoachTone={setSkillCoachTone}
+              onSaveSkill={handleSaveSkill}
+              onToggleSkillStatus={handleToggleSkillStatus}
+              onRequestDeleteSkill={handleRequestDeleteSkill}
+              onFetchRemoteSkill={handleFetchRemoteSkill}
+              onCopyWithFeedback={copyWithFeedback}
+              copiedKey={copiedKey}
+              onRunSkillInAssistant={handleLaunchSkillInAssistant}
+              onNotify={(msg, isError) => {
+                if (isError) {
+                  setAlertMessage(msg);
+                } else {
+                  setAlertMessage(null);
+                  setStatusMessage(msg);
+                }
+              }}
+            />
+          )}
+        </div>
+      </main>
+
+      <ConfirmActionModal
+        pending={pendingConfirm}
+        busy={confirmBusy}
+        onCancel={() => {
+          if (!confirmBusy) setPendingConfirm(null);
+        }}
+        onConfirm={() => void executePendingConfirmation()}
+      />
+    </div>
+  );
+}

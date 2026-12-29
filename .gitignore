@@ -1,0 +1,27 @@
+# Dependencies & build output
+node_modules/
+dist/
+coverage/
+*.log
+*.tsbuildinfo
+.DS_Store
+
+# Local environment secrets (never commit; use .env.example)
+.env
+.env.*
+!.env.example
+
+# Host home directory artifacts & user uploads
+.android/
+.bash_logout
+.bashrc
+.cache/
+.config/
+.dart-tool/
+.gemini/
+.gradle/
+.local/
+.npm/
+.profile
+.pub-cache/
+upload/

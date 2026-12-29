@@ -1,0 +1,6 @@
+{
+  "name": "personal-os",
+  "version": "1.4.0",
+  "description": "Portable Personal OS plugin bundling 3-account Google Workspace orchestration skills, consolidated safety guardrails (rules/AGENTS.md), hosted Streamable HTTP MCP config, and an 8-tool local stdio MCP fallback.",
+  "homepage": "https://my-personal-os.cloud.run"
+}
