@@ -1,6 +1,7 @@
 import express from 'express';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import admin from 'firebase-admin';
@@ -1808,6 +1809,408 @@ app.get('/api/integrations/events/log', requireFirebaseAuth, (req, res) => {
     .slice(0, 15)
     .map(({ ownerUid: _omit, ...rest }) => rest);
   return res.json({ events: visible });
+});
+
+// =============================================================================
+// YOUTUBE VIDEO STUDIO API (Storyboard + Gemini Omni 1.2 Flash Interactions API)
+// =============================================================================
+
+function resolveStudioGeminiClient(req) {
+  const headerKey = String(req.headers['x-gemini-api-key'] || '').trim();
+  if (headerKey.length >= 16 && headerKey.length <= 200) {
+    // Session-only BYOK client — never logged, persisted, or echoed back
+    return new GoogleGenAI({ apiKey: headerKey });
+  }
+  return geminiClient;
+}
+
+function buildFallbackVideoStoryboard(rawTopic, aspectRatio = '16:9', durationSeconds = 30) {
+  const topic = String(rawTopic || '').trim().slice(0, 500) || 'Lord Rama — Epic YouTube Teaser';
+  const safeAspect = aspectRatio === '9:16' ? '9:16' : '16:9';
+  const safeDuration = [10, 15, 30].includes(Number(durationSeconds)) ? Number(durationSeconds) : 30;
+  const lower = topic.toLowerCase();
+  const theme = /(rama|ram\b|ayodhya|sita|hanuman|krishna|vishnu|dharma|surya|golden)/.test(lower)
+    ? 'golden_ayodhya'
+    : /(shiva|mahadev|kailash|rudra|trishul|neelkanth|adiyogi|cosmic)/.test(lower)
+      ? 'cosmic_shiva'
+      : /(ai|agent|tech|code|orchestrat|startup|wealth|finance)/.test(lower)
+        ? 'modern_tech'
+        : 'cinematic_epic';
+
+  const seg = Math.round((safeDuration / 4) * 10) / 10;
+  const fmt = (n) => `0:${String(Math.round(n)).padStart(2, '0')}`;
+  const frameLabel = safeAspect === '9:16' ? 'vertical 9:16 YouTube Shorts' : 'widescreen 16:9 IMAX cinema';
+  const shortHeadline = topic.split(/[—\-:|]/)[0].trim().slice(0, 38).toUpperCase() || 'EPIC TEASER';
+
+  if (theme === 'golden_ayodhya' && /ram/i.test(topic)) {
+    const scenes = [
+      {
+        index: 1,
+        timeWindow: `0:00 – ${fmt(seg)}`,
+        headline: 'AT THE DAWN OF AYODHYA',
+        subtitle: 'WHERE DHARMA MEETS ETERNITY',
+        visualDirection: 'Golden sunrise mist rising over ancient Ayodhya spires beside the Sarayu River.',
+        flowPrompt: `Ultra-cinematic ${frameLabel} aerial shot over golden temples of ancient Ayodhya along the glowing Sarayu River at dawn, volumetric warm saffron sunbeams cutting through morning mist, floating lotus petals, slow majestic push-in, ambient temple bells and bansuri flute.`,
+      },
+      {
+        index: 2,
+        timeWindow: `${fmt(seg)} – ${fmt(seg * 2)}`,
+        headline: 'THE SACRED KODANDA BOW',
+        subtitle: 'FORGED IN TRUTH • GUIDED BY DUTY',
+        visualDirection: 'Close-up of the ornate golden bow Kodanda catching first sunrise light with embers.',
+        flowPrompt: `Dramatic cinematic ${frameLabel} close-up of the sacred golden bow Kodanda illuminated by golden sunrise light, glowing dust motes and warm sparks rising in slow motion, shallow depth of field, resonant conch shell sound.`,
+      },
+      {
+        index: 3,
+        timeWindow: `${fmt(seg * 2)} – ${fmt(seg * 3)}`,
+        headline: 'MARYADA PURUSHOTTAM',
+        subtitle: 'SERENE STRENGTH • UNSHAKABLE RESOLVE',
+        visualDirection: 'Heroic reverent portrait of Lord Rama standing serene in saffron silk with a divine solar halo.',
+        flowPrompt: `Reverent epic ${frameLabel} cinematic shot of Lord Rama standing serenely on a temple terrace overlooking Ayodhya at sunrise, flowing saffron and gold silk, holding his celestial bow, calm compassionate gaze, subtle golden solar aura, slow orbital camera pan.`,
+      },
+      {
+        index: 4,
+        timeWindow: `${fmt(seg * 3)} – ${fmt(safeDuration)}`,
+        headline: 'JAI SHRI RAM',
+        subtitle: 'THE ETERNAL LIGHT OF DHARMA',
+        visualDirection: 'Glowing golden sun mandala over illuminated Ayodhya with thousands of diyas.',
+        flowPrompt: `Triumphant ${frameLabel} finale of Lord Rama framed by a glowing golden sacred geometry sun mandala as thousands of diyas light up Ayodhya below, warm celestial crescendo, Indian orchestral strings and dholak pulse, smooth cinematic fade out.`,
+      },
+    ];
+    return {
+      topic,
+      aspectRatio: safeAspect,
+      durationSeconds: safeDuration,
+      theme,
+      engineMode: 'director_engine',
+      youtubeTitle: `JAI SHRI RAM | Lord Rama Epic ${safeDuration}s Teaser (${safeAspect === '9:16' ? 'Shorts' : 'HD'}) #JaiShriRam`,
+      youtubeDescription: `From the golden dawn of Ayodhya rises the eternal light of Dharma — Shri Rama.\n\nCreated with Personal OS Video Studio.\n\n#LordRama #JaiShriRam #Ayodhya #Ramayana #Dharma`,
+      youtubeTags: ['#LordRama', '#JaiShriRam', '#Ayodhya', '#Ramayana', '#Dharma'],
+      audioMood: 'Warm tanpura drone + bansuri flute + temple bell overtones',
+      scenes,
+      combinedOmniPrompt: `${scenes[0].flowPrompt} Seamlessly transition to ${scenes[2].flowPrompt}`,
+      extensionPrompts: [
+        'Extend smoothly by 10 seconds: reveal the sacred golden bow Kodanda in glowing sunrise embers, transitioning toward a serene heroic close-up of Lord Rama with golden aura.',
+        'Extend smoothly into a triumphant 5-second finale: a glowing golden sun mandala expands behind Lord Rama over illuminated Ayodhya with orchestral crescendo and clean fade out.',
+      ],
+    };
+  }
+
+  const scenes = [
+    {
+      index: 1,
+      timeWindow: `0:00 – ${fmt(seg)}`,
+      headline: shortHeadline,
+      subtitle: 'OPENING HOOK • ATMOSPHERE',
+      visualDirection: `Wide cinematic establishing shot introducing ${topic}.`,
+      flowPrompt: `Ultra-cinematic ${frameLabel} establishing shot depicting ${topic}, rich atmospheric depth, volumetric lighting, crisp anamorphic contrast, slow majestic push-in.`,
+    },
+    {
+      index: 2,
+      timeWindow: `${fmt(seg)} – ${fmt(seg * 2)}`,
+      headline: 'THE MOMENTUM BUILDS',
+      subtitle: 'ICONIC SYMBOL • DETAIL',
+      visualDirection: `Close-up highlighting the core motif of ${topic}.`,
+      flowPrompt: `Dramatic ${frameLabel} close-up capturing the defining symbol of ${topic}, floating illuminated particles, shallow depth of field, subtle orbital camera motion.`,
+    },
+    {
+      index: 3,
+      timeWindow: `${fmt(seg * 2)} – ${fmt(seg * 3)}`,
+      headline: 'THE HERO REVEAL',
+      subtitle: 'PRESENCE & SCALE',
+      visualDirection: `Centerpiece reveal of ${topic} in luminous rim lighting.`,
+      flowPrompt: `Epic ${frameLabel} centerpiece hero reveal for ${topic}, commanding symmetrical composition, rich cinematic color grade, smooth crane rise.`,
+    },
+    {
+      index: 4,
+      timeWindow: `${fmt(seg * 3)} – ${fmt(safeDuration)}`,
+      headline: shortHeadline,
+      subtitle: 'OFFICIAL YOUTUBE TEASER',
+      visualDirection: `Grand finale crescendo ready for YouTube upload.`,
+      flowPrompt: `Triumphant ${frameLabel} finale for ${topic}, luminous glow bloom, refined filmic contrast, smooth pull-back into clean fade-out.`,
+    },
+  ];
+
+  const cleanTag = `#${shortHeadline.replace(/[^A-Z0-9]+/g, '') || 'Teaser'}`;
+  return {
+    topic,
+    aspectRatio: safeAspect,
+    durationSeconds: safeDuration,
+    theme,
+    engineMode: 'director_engine',
+    youtubeTitle: `${shortHeadline} | Official ${safeDuration}s Teaser ${safeAspect === '9:16' ? '#Shorts' : '(HD)'}`,
+    youtubeDescription: `${topic}\n\nProduced with Personal OS Video Studio.\n\n${cleanTag} #YouTubeTeaser #Cinematic`,
+    youtubeTags: [cleanTag, '#Cinematic', '#Teaser', safeAspect === '9:16' ? '#Shorts' : '#HD'],
+    audioMood: 'Deep cinematic ambient drone + harmonic swells',
+    scenes,
+    combinedOmniPrompt: `${scenes[0].flowPrompt} Seamlessly transition to ${scenes[2].flowPrompt}`,
+    extensionPrompts: [
+      `Extend smoothly by 10 seconds with dynamic camera movement and rich lighting depicting ${topic}.`,
+      `Extend smoothly into a 5-second grand finale with luminous bloom and cinematic fade-out for ${topic}.`,
+    ],
+  };
+}
+
+const STORYBOARD_SCHEMA = {
+  type: 'object',
+  properties: {
+    youtubeTitle: { type: 'string' },
+    youtubeDescription: { type: 'string' },
+    youtubeTags: { type: 'array', items: { type: 'string' } },
+    audioMood: { type: 'string' },
+    scenes: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          index: { type: 'number' },
+          timeWindow: { type: 'string' },
+          headline: { type: 'string' },
+          subtitle: { type: 'string' },
+          visualDirection: { type: 'string' },
+          flowPrompt: { type: 'string' },
+        },
+        required: ['index', 'timeWindow', 'headline', 'subtitle', 'visualDirection', 'flowPrompt'],
+      },
+    },
+    combinedOmniPrompt: { type: 'string' },
+    extensionPrompts: { type: 'array', items: { type: 'string' } },
+  },
+  required: [
+    'youtubeTitle',
+    'youtubeDescription',
+    'youtubeTags',
+    'audioMood',
+    'scenes',
+    'combinedOmniPrompt',
+    'extensionPrompts',
+  ],
+};
+
+async function waitForInteractionCompletion(client, initialInteraction, maxWaitMs = 210_000) {
+  let current = initialInteraction;
+  const deadline = Date.now() + maxWaitMs;
+  while (
+    current &&
+    (current.status === 'in_progress' || current.status === 'queued') &&
+    Date.now() < deadline
+  ) {
+    await new Promise((r) => setTimeout(r, 4000));
+    current = await client.interactions.get(current.id);
+  }
+  return current;
+}
+
+app.get('/api/studio/video/capabilities', (_req, res) => {
+  res.json({
+    featuredVideoUrl: '/media/lord_shiva_teaser_30s.mp4',
+    featuredPosterUrl: '/media/lord_shiva_poster.jpg',
+    googleFlowPublicApiAvailable: false,
+    googleFlowWebUrl: 'https://flow.google.com/',
+    nativeVideoModel: 'gemini-omni-1.2-flash',
+    serverGeminiKeyConfigured: Boolean(geminiClient),
+    supportsSessionByokHeader: true,
+    supportedAspectRatios: ['16:9', '9:16'],
+    supportedDurations: [10, 15, 30],
+    supportedResolutions: ['720p', '1080p'],
+  });
+});
+
+app.post('/api/studio/video/storyboard', requireFirebaseAuth, async (req, res) => {
+  const topic = String(req.body?.topic || '').trim().slice(0, 600);
+  if (!topic) {
+    return res.status(400).json({ error: 'Please provide a video topic or prompt.' });
+  }
+  const aspectRatio = req.body?.aspectRatio === '9:16' ? '9:16' : '16:9';
+  const durationSeconds = [10, 15, 30].includes(Number(req.body?.durationSeconds))
+    ? Number(req.body.durationSeconds)
+    : 30;
+
+  const fallback = buildFallbackVideoStoryboard(topic, aspectRatio, durationSeconds);
+  const client = resolveStudioGeminiClient(req);
+  if (!client) {
+    return res.json(fallback);
+  }
+
+  try {
+    const prompt = [
+      'You are an award-winning cinematic teaser director for YouTube and Google Flow / Gemini Omni 1.2 Flash.',
+      `Create a crisp 4-scene ${durationSeconds}-second ${aspectRatio} YouTube teaser storyboard for: "${topic}".`,
+      'Keep headlines short (3-6 words, uppercase) for clean on-screen title overlays, and make each flowPrompt vivid, reverent, camera-directed, and ready for gemini-omni-1.2-flash or Google Flow.',
+      'Include two short extensionPrompts (10s and 5s) for turn-by-turn 30s video chaining.',
+    ].join('\n');
+
+    const interaction = await client.interactions.create({
+      model: 'gemini-helium',
+      input: prompt,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: STORYBOARD_SCHEMA,
+      },
+    });
+
+    if (interaction?.output_text) {
+      const parsed = JSON.parse(interaction.output_text);
+      if (Array.isArray(parsed.scenes) && parsed.scenes.length >= 2) {
+        return res.json({
+          topic,
+          aspectRatio,
+          durationSeconds,
+          theme: fallback.theme,
+          engineMode: 'gemini',
+          youtubeTitle: String(parsed.youtubeTitle || fallback.youtubeTitle).slice(0, 140),
+          youtubeDescription: String(parsed.youtubeDescription || fallback.youtubeDescription).slice(0, 1500),
+          youtubeTags: Array.isArray(parsed.youtubeTags) && parsed.youtubeTags.length > 0
+            ? parsed.youtubeTags.slice(0, 10).map((t) => String(t).slice(0, 40))
+            : fallback.youtubeTags,
+          audioMood: String(parsed.audioMood || fallback.audioMood).slice(0, 200),
+          scenes: parsed.scenes.slice(0, 4).map((s, idx) => ({
+            index: idx + 1,
+            timeWindow: String(s.timeWindow || fallback.scenes[idx]?.timeWindow || ''),
+            headline: String(s.headline || fallback.scenes[idx]?.headline || '').slice(0, 60),
+            subtitle: String(s.subtitle || fallback.scenes[idx]?.subtitle || '').slice(0, 80),
+            visualDirection: String(s.visualDirection || '').slice(0, 300),
+            flowPrompt: String(s.flowPrompt || '').slice(0, 800),
+          })),
+          combinedOmniPrompt: String(parsed.combinedOmniPrompt || fallback.combinedOmniPrompt).slice(0, 1400),
+          extensionPrompts: Array.isArray(parsed.extensionPrompts) && parsed.extensionPrompts.length > 0
+            ? parsed.extensionPrompts.slice(0, 2).map((p) => String(p).slice(0, 600))
+            : fallback.extensionPrompts,
+        });
+      }
+    }
+    return res.json(fallback);
+  } catch (err) {
+    console.warn('Video storyboard Gemini fallback:', err.message);
+    return res.json(fallback);
+  }
+});
+
+app.post('/api/studio/video/generate', requireFirebaseAuth, async (req, res) => {
+  const prompt = String(req.body?.prompt || '').trim().slice(0, 1500);
+  if (!prompt) {
+    return res.status(400).json({ error: 'Video prompt is required.' });
+  }
+
+  const client = resolveStudioGeminiClient(req);
+  if (!client) {
+    return res.status(400).json({
+      code: 'GEMINI_KEY_REQUIRED',
+      error:
+        'Native gemini-omni-1.2-flash AI video generation requires a Gemini API key. Paste a session-only key from aistudio.google.com in Video Studio (never stored), or use Engine 1 ($0 Instant On-Device Renderer) right now with zero key.',
+    });
+  }
+
+  const aspectRatio = req.body?.aspectRatio === '9:16' ? '9:16' : '16:9';
+  const resolution = req.body?.resolution === '1080p' ? '1080p' : '720p';
+  const requestedDuration = [10, 15, 30].includes(Number(req.body?.durationSeconds))
+    ? Number(req.body.durationSeconds)
+    : 15;
+  const extensionPrompts = Array.isArray(req.body?.extensionPrompts)
+    ? req.body.extensionPrompts.map((p) => String(p || '').trim().slice(0, 600)).filter(Boolean)
+    : [];
+
+  const firstDuration = requestedDuration === 10 ? '10s' : '15s';
+  let tmpPath = null;
+
+  try {
+    // Turn 1: Initial clip (10s or 15s) via official gemini-omni-1.2-flash Interactions API
+    let interaction = await client.interactions.create({
+      model: 'gemini-omni-1.2-flash',
+      input: [{ type: 'text', text: prompt }],
+      response_format: {
+        type: 'video',
+        delivery: 'uri',
+        aspect_ratio: aspectRatio,
+        duration: firstDuration,
+        resolution,
+      },
+    });
+    interaction = await waitForInteractionCompletion(client, interaction);
+
+    if (!interaction || interaction.status === 'failed') {
+      throw new Error(interaction?.error?.message || 'Gemini Omni 1.2 Flash interaction failed.');
+    }
+
+    // For 30s teasers, chain turn-by-turn extensions (+10s then +5s) via previous_interaction_id
+    if (requestedDuration === 30 && interaction.id) {
+      const ext1 =
+        extensionPrompts[0] ||
+        'Extend this video seamlessly by 10 seconds with sweeping cinematic camera movement and escalating audio.';
+      interaction = await client.interactions.create({
+        model: 'gemini-omni-1.2-flash',
+        previous_interaction_id: interaction.id,
+        input: [{ type: 'text', text: ext1 }],
+        response_format: {
+          type: 'video',
+          delivery: 'uri',
+          aspect_ratio: aspectRatio,
+          duration: '10s',
+          resolution,
+        },
+      });
+      interaction = await waitForInteractionCompletion(client, interaction);
+
+      if (interaction && interaction.status !== 'failed' && interaction.id) {
+        const ext2 =
+          extensionPrompts[1] ||
+          'Extend seamlessly by 5 seconds into a majestic crescendo finale and clean cinematic fade-out.';
+        interaction = await client.interactions.create({
+          model: 'gemini-omni-1.2-flash',
+          previous_interaction_id: interaction.id,
+          input: [{ type: 'text', text: ext2 }],
+          response_format: {
+            type: 'video',
+            delivery: 'uri',
+            aspect_ratio: aspectRatio,
+            duration: '5s',
+            resolution,
+          },
+        });
+        interaction = await waitForInteractionCompletion(client, interaction);
+      }
+    }
+
+    const outVideo = interaction?.output_video;
+    let videoBuffer = null;
+
+    if (outVideo?.uri) {
+      tmpPath = path.join(os.tmpdir(), `personal-os-video-${crypto.randomUUID()}.mp4`);
+      await client.files.download({ file: outVideo.uri, downloadPath: tmpPath });
+      videoBuffer = await fs.promises.readFile(tmpPath);
+    } else if (outVideo?.data) {
+      videoBuffer = Buffer.from(outVideo.data, 'base64');
+    } else {
+      throw new Error('Video generation completed without a downloadable video URI or payload.');
+    }
+
+    const safeSlug =
+      prompt
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '_')
+        .replace(/^_|_$/g, '')
+        .slice(0, 28) || 'personal_os_ai_teaser';
+    const fileName = `${safeSlug}_${requestedDuration}s.mp4`;
+
+    res.setHeader('Content-Type', 'video/mp4');
+    res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+    res.setHeader('X-Video-Model', 'gemini-omni-1.2-flash');
+    if (interaction?.id) {
+      res.setHeader('X-Interaction-Id', String(interaction.id));
+    }
+    return res.status(200).send(videoBuffer);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn('Gemini Omni video generation failed:', msg);
+    return res.status(502).json({
+      error: `Native AI video generation failed: ${msg}`,
+    });
+  } finally {
+    if (tmpPath) {
+      fs.promises.unlink(tmpPath).catch(() => {});
+    }
+  }
 });
 
 // =============================================================================

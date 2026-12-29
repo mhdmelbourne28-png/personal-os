@@ -25,7 +25,7 @@ import {
   Calendar,
   CheckCircle2,
   Circle,
-  Clock,
+  Clapperboard,
   Download,
   ExternalLink,
   FileText,
@@ -71,10 +71,23 @@ import {
   serializeMorningRitualToSkillPayload,
   type MorningRitualConfig,
 } from './services/morningRitual';
+import {
+  encodeTaskNotes,
+  parseTaskNotes,
+  type NewTaskInput,
+} from './services/taskHorizons';
+import type {
+  VideoAspectRatio,
+  VideoDurationSeconds,
+  VideoResolution,
+  VideoStoryboard,
+} from './services/videoStudio';
 import { GoogleAuthorizeButton } from './components/GoogleAuthorizeButton';
 import { SkillStudio } from './components/SkillStudio';
 import { AssistantHub } from './components/AssistantHub';
 import { AutomationsHub } from './components/AutomationsHub';
+import { ActivitiesTasksHub } from './components/ActivitiesTasksHub';
+import { VideoStudioHub } from './components/VideoStudioHub';
 import {
   MorningRitualCard,
   type PhoneSyncResult,
@@ -103,7 +116,6 @@ import type {
   PriorityLevel,
   ProposedAction,
   Reminder,
-  ReminderCategory,
   SkillStatus,
   WorkspaceAccount,
   WorkspaceItem,
@@ -125,19 +137,30 @@ const NAV_ITEMS: Array<{ id: NavTab; label: string; shortLabel: string; icon: ty
   { id: 'command', label: 'Command Center', shortLabel: 'Home', icon: LayoutDashboard },
   { id: 'assistant', label: 'AI Assistant', shortLabel: 'Assistant', icon: Bot },
   { id: 'workspace', label: '3-Account Hub', shortLabel: 'Accounts', icon: Layers },
-  { id: 'reminders', label: 'Reminders', shortLabel: 'Tasks', icon: CheckCircle2 },
+  { id: 'reminders', label: 'Activities & Tasks', shortLabel: 'Tasks', icon: CheckCircle2 },
+  { id: 'studio', label: 'Video Studio', shortLabel: 'Studio', icon: Clapperboard },
   { id: 'health', label: 'Fitness Coach', shortLabel: 'Fitness', icon: HeartPulse },
   { id: 'goals', label: 'Future Goals', shortLabel: 'Goals', icon: Target },
   { id: 'automations', label: 'Automations', shortLabel: 'Flows', icon: Workflow },
   { id: 'skill', label: 'Skill Studio', shortLabel: 'Skills', icon: Sparkles },
 ];
 
-const MOBILE_BOTTOM_TABS: NavTab[] = ['command', 'assistant', 'workspace', 'health', 'skill'];
+const MOBILE_BOTTOM_TABS: NavTab[] = ['command', 'reminders', 'assistant', 'health', 'studio'];
 
 function resolveInitialTab(): NavTab {
   if (typeof window === 'undefined') return 'command';
   const raw = new URLSearchParams(window.location.search).get('tab');
-  const valid: NavTab[] = ['command', 'assistant', 'workspace', 'reminders', 'health', 'goals', 'automations', 'skill'];
+  const valid: NavTab[] = [
+    'command',
+    'assistant',
+    'workspace',
+    'reminders',
+    'studio',
+    'health',
+    'goals',
+    'automations',
+    'skill',
+  ];
   return raw && valid.includes(raw as NavTab) ? (raw as NavTab) : 'command';
 }
 
@@ -222,13 +245,8 @@ export default function App() {
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmation | null>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
 
-  // Quick-add reminder form
+  // Quick-add reminder form (Command Center)
   const [remTitle, setRemTitle] = useState('');
-  const [remCategory, setRemCategory] = useState<ReminderCategory>('work');
-  const [remPriority, setRemPriority] = useState<PriorityLevel>('medium');
-  const [remDue, setRemDue] = useState('');
-  const [remGoalId, setRemGoalId] = useState('');
-  const [remNotes, setRemNotes] = useState('');
 
   // Goal form
   const [goalTitle, setGoalTitle] = useState('');
@@ -672,37 +690,76 @@ export default function App() {
     e.preventDefault();
     const title = remTitle.trim();
     if (!title) return;
+    const ok = await handleAddStructuredTask({
+      title,
+      category: 'personal',
+      priority: 'medium',
+      dueAt: '',
+      linkedGoalId: '',
+      horizon: 'one_time',
+      activityTag: '',
+      progress: 0,
+      targetEndDate: '',
+      notes: '',
+    });
+    if (ok) setRemTitle('');
+  }
+
+  async function handleAddStructuredTask(input: NewTaskInput): Promise<boolean> {
+    const title = input.title.trim();
+    if (!title) return false;
     const activeUser = await ensureSignedIn();
-    if (!activeUser) return;
+    if (!activeUser) return false;
     const nowIso = new Date().toISOString();
+    const encodedNotes = encodeTaskNotes(
+      {
+        horizon: input.horizon,
+        activityTag: input.activityTag,
+        progress: input.progress,
+        targetEndDate: input.targetEndDate,
+      },
+      input.notes
+    );
     try {
       await addDoc(collection(db, 'reminders'), {
         ownerId: activeUser.uid,
         title: title.slice(0, 240),
-        category: remCategory,
-        dueAt: remDue ? new Date(remDue).toISOString() : '',
-        priority: remPriority,
-        completed: false,
-        linkedGoalId: remGoalId || '',
-        notes: remNotes.trim().slice(0, 1000),
+        category: input.category,
+        dueAt: input.dueAt || '',
+        priority: input.priority,
+        completed: input.progress >= 100,
+        linkedGoalId: input.linkedGoalId || '',
+        notes: encodedNotes,
         createdAt: nowIso,
         updatedAt: nowIso,
       });
-      setRemTitle('');
-      setRemDue('');
-      setRemGoalId('');
-      setRemNotes('');
-      setStatusMessage('Reminder saved.');
+      setStatusMessage(`Saved "${title.slice(0, 60)}" to Activities & Tasks.`);
+      return true;
     } catch (err) {
       handleFirestoreError(err, OperationType.CREATE, 'reminders');
+      return false;
     }
   }
 
   async function handleToggleReminder(r: Reminder) {
     if (!auth.currentUser) return;
+    const nextCompleted = !r.completed;
+    const parsed = parseTaskNotes(r.notes, r.completed);
+    const updatedNotes = parsed.hasStructuredMeta
+      ? encodeTaskNotes(
+          {
+            horizon: parsed.horizon,
+            activityTag: parsed.activityTag,
+            progress: nextCompleted ? 100 : parsed.progress >= 100 ? 0 : parsed.progress,
+            targetEndDate: parsed.targetEndDate,
+          },
+          parsed.userNotes
+        )
+      : r.notes || '';
     try {
       await updateDoc(doc(db, 'reminders', r.id), {
-        completed: !r.completed,
+        completed: nextCompleted,
+        notes: updatedNotes,
         updatedAt: new Date().toISOString(),
       });
     } catch (err) {
@@ -710,13 +767,120 @@ export default function App() {
     }
   }
 
-  async function handleDeleteReminder(id: string) {
+  async function handleUpdateTaskProgress(r: Reminder, nextProgress: number) {
+    if (!auth.currentUser) return;
+    const clamped = Math.max(0, Math.min(100, Math.round(nextProgress)));
+    const parsed = parseTaskNotes(r.notes, r.completed);
+    const encoded = encodeTaskNotes(
+      {
+        horizon: parsed.horizon,
+        activityTag: parsed.activityTag,
+        progress: clamped,
+        targetEndDate: parsed.targetEndDate,
+      },
+      parsed.userNotes
+    );
+    try {
+      await updateDoc(doc(db, 'reminders', r.id), {
+        completed: clamped >= 100,
+        notes: encoded,
+        updatedAt: new Date().toISOString(),
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `reminders/${r.id}`);
+    }
+  }
+
+  async function handleDeleteTaskWithFeedback(r: Reminder) {
     if (!auth.currentUser) return;
     try {
-      await deleteDoc(doc(db, 'reminders', id));
+      await deleteDoc(doc(db, 'reminders', r.id));
+      setStatusMessage(`Removed "${r.title.slice(0, 60)}".`);
     } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, `reminders/${id}`);
+      handleFirestoreError(err, OperationType.DELETE, `reminders/${r.id}`);
     }
+  }
+
+  async function handleFetchVideoStoryboard(params: {
+    topic: string;
+    aspectRatio: VideoAspectRatio;
+    durationSeconds: VideoDurationSeconds;
+    geminiApiKey?: string;
+  }): Promise<VideoStoryboard> {
+    const activeUser = auth.currentUser;
+    if (!activeUser) {
+      throw new Error('Sign in with Google to call the cloud storyboard endpoint.');
+    }
+    const idToken = await activeUser.getIdToken();
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    };
+    if (params.geminiApiKey) {
+      headers['X-Gemini-Api-Key'] = params.geminiApiKey;
+    }
+    const resp = await fetch('/api/studio/video/storyboard', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        topic: params.topic,
+        aspectRatio: params.aspectRatio,
+        durationSeconds: params.durationSeconds,
+      }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      throw new Error(data.error || `Storyboard generation failed (HTTP ${resp.status}).`);
+    }
+    return data as VideoStoryboard;
+  }
+
+  async function handleGenerateNativeAiVideo(params: {
+    prompt: string;
+    aspectRatio: VideoAspectRatio;
+    durationSeconds: VideoDurationSeconds;
+    resolution: VideoResolution;
+    extensionPrompts: string[];
+    geminiApiKey?: string;
+  }): Promise<{ blob: Blob; fileName: string; model: string; interactionId?: string }> {
+    const activeUser = await ensureSignedIn();
+    if (!activeUser) {
+      throw new Error('Sign in with Google to generate native AI videos.');
+    }
+    const idToken = await activeUser.getIdToken();
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    };
+    if (params.geminiApiKey) {
+      headers['X-Gemini-Api-Key'] = params.geminiApiKey;
+    }
+    const resp = await fetch('/api/studio/video/generate', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        prompt: params.prompt,
+        aspectRatio: params.aspectRatio,
+        durationSeconds: params.durationSeconds,
+        resolution: params.resolution,
+        extensionPrompts: params.extensionPrompts,
+      }),
+    });
+    if (!resp.ok) {
+      const errJson = await resp.json().catch(() => ({}));
+      throw new Error(
+        errJson.error || `Native AI video generation failed (HTTP ${resp.status}).`
+      );
+    }
+    const blob = await resp.blob();
+    const disp = resp.headers.get('Content-Disposition') || '';
+    const match = disp.match(/filename="([^"]+)"/);
+    return {
+      blob,
+      fileName: match?.[1] || `personal_os_${params.durationSeconds}s.mp4`,
+      model: resp.headers.get('X-Video-Model') || 'gemini-omni-1.2-flash',
+      interactionId: resp.headers.get('X-Interaction-Id') || undefined,
+    };
   }
 
   async function handleAddGoal(e: FormEvent) {
@@ -1912,6 +2076,14 @@ export default function App() {
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
+                    onClick={() => setActiveTab('studio')}
+                    className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-amber-500/40 bg-amber-500/15 px-4 py-2.5 text-sm font-semibold text-amber-200 transition hover:bg-amber-500/25"
+                  >
+                    <Clapperboard className="h-4 w-4" aria-hidden="true" />
+                    <span>Video Studio</span>
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => setActiveTab('assistant')}
                     className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-sky-500/40 bg-sky-500/15 px-4 py-2.5 text-sm font-semibold text-sky-200 transition hover:bg-sky-500/25"
                   >
@@ -1968,7 +2140,7 @@ export default function App() {
                   <p className="text-xs font-medium text-slate-400">Active Focus</p>
                   <p className="mt-2 text-2xl font-bold text-white">{openReminders.length}</p>
                   <p className="mt-1 text-xs text-slate-400">
-                    open reminder(s) • {activeGoals.length} goal(s)
+                    open task(s) • {activeGoals.length} goal(s)
                   </p>
                 </div>
               </div>
@@ -2077,13 +2249,22 @@ export default function App() {
                   onSubmit={handleAddReminder}
                   className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5"
                 >
-                  <h3 className="text-sm font-semibold text-white">Quick Reminder</h3>
+                  <div className="flex items-center justify-between">
+                    <h3 className="text-sm font-semibold text-white">Quick Task / Activity</h3>
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('reminders')}
+                      className="cursor-pointer text-xs font-medium text-sky-400 hover:text-sky-300"
+                    >
+                      All Horizons & Presets
+                    </button>
+                  </div>
                   <div className="mt-3 flex gap-2">
                     <input
                       type="text"
                       value={remTitle}
                       onChange={(e) => setRemTitle(e.target.value)}
-                      placeholder="e.g., Review Q1 roadmap, 45-min Zone 2 run..."
+                      placeholder="e.g., Dinner at 8pm, Outskill Session, PTE Speaking..."
                       maxLength={240}
                       className="flex-1 rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2 text-sm text-white placeholder-slate-500 focus:border-sky-500 focus:outline-none"
                     />
@@ -2531,155 +2712,16 @@ export default function App() {
             </div>
           )}
 
-          {/* TAB 3: REMINDERS */}
+          {/* TAB 3: PERSONAL ACTIVITIES & MULTI-HORIZON TASKS */}
           {activeTab === 'reminders' && (
-            <div className="space-y-6">
-              <div>
-                <h2 className="text-2xl font-bold tracking-tight text-white">
-                  Reminders & Schedule
-                </h2>
-                <p className="text-sm text-slate-400">
-                  Capture daily commitments, prioritize them, and link actions to future goals.
-                </p>
-              </div>
-
-              <form
-                onSubmit={handleAddReminder}
-                className="grid gap-3 rounded-2xl border border-slate-800 bg-slate-900/70 p-5 md:grid-cols-2"
-              >
-                <input
-                  type="text"
-                  value={remTitle}
-                  onChange={(e) => setRemTitle(e.target.value)}
-                  placeholder="Reminder title..."
-                  maxLength={240}
-                  className="rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2 text-sm text-white placeholder-slate-500 md:col-span-2"
-                />
-                <select
-                  value={remCategory}
-                  onChange={(e) => setRemCategory(e.target.value as ReminderCategory)}
-                  className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
-                >
-                  <option value="work">Work</option>
-                  <option value="personal">Personal</option>
-                  <option value="health">Health & Fitness</option>
-                  <option value="goal">Future Goal</option>
-                </select>
-                <select
-                  value={remPriority}
-                  onChange={(e) => setRemPriority(e.target.value as PriorityLevel)}
-                  className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
-                >
-                  <option value="high">High Priority</option>
-                  <option value="medium">Medium Priority</option>
-                  <option value="low">Low Priority</option>
-                </select>
-                <input
-                  type="datetime-local"
-                  value={remDue}
-                  onChange={(e) => setRemDue(e.target.value)}
-                  className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
-                />
-                <select
-                  value={remGoalId}
-                  onChange={(e) => setRemGoalId(e.target.value)}
-                  className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
-                >
-                  <option value="">Link to Goal (optional)</option>
-                  {goals.map((g) => (
-                    <option key={g.id} value={g.id}>
-                      {g.title}
-                    </option>
-                  ))}
-                </select>
-                <input
-                  type="text"
-                  value={remNotes}
-                  onChange={(e) => setRemNotes(e.target.value)}
-                  placeholder="Optional notes..."
-                  maxLength={1000}
-                  className="rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2 text-sm text-white placeholder-slate-500 md:col-span-2"
-                />
-                <button
-                  type="submit"
-                  className="inline-flex cursor-pointer items-center justify-center gap-2 rounded-xl bg-sky-500 px-4 py-2.5 text-sm font-semibold text-slate-950 hover:bg-sky-400 md:col-span-2"
-                >
-                  <Plus className="h-4 w-4" /> Save Reminder
-                </button>
-              </form>
-
-              <div className="space-y-2.5">
-                {reminders.map((r) => {
-                  const linked = goals.find((g) => g.id === r.linkedGoalId);
-                  return (
-                    <div
-                      key={r.id}
-                      className={`flex items-center justify-between gap-4 rounded-2xl border p-4 transition ${
-                        r.completed
-                          ? 'border-slate-800/50 bg-slate-900/30 opacity-65'
-                          : 'border-slate-800 bg-slate-900/70'
-                      }`}
-                    >
-                      <button
-                        type="button"
-                        onClick={() => void handleToggleReminder(r)}
-                        className="flex min-w-0 flex-1 cursor-pointer items-start gap-3 text-left"
-                      >
-                        {r.completed ? (
-                          <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0 text-emerald-400" />
-                        ) : (
-                          <Circle className="mt-0.5 h-5 w-5 shrink-0 text-slate-500" />
-                        )}
-                        <div className="min-w-0">
-                          <p
-                            className={`text-sm font-medium ${
-                              r.completed ? 'line-through text-slate-400' : 'text-white'
-                            }`}
-                          >
-                            {r.title}
-                          </p>
-                          <p className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-slate-400">
-                            <span className="capitalize">{r.category}</span>
-                            {r.dueAt && (
-                              <span className="inline-flex items-center gap-1">
-                                <Clock className="h-3 w-3" /> {formatTimeShort(r.dueAt)}
-                              </span>
-                            )}
-                            {linked && (
-                              <span className="text-sky-400">→ {linked.title}</span>
-                            )}
-                          </p>
-                          {r.notes && <p className="mt-1 text-xs text-slate-500">{r.notes}</p>}
-                        </div>
-                      </button>
-
-                      <div className="flex items-center gap-2">
-                        <span
-                          className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase ${priorityBadge(
-                            r.priority
-                          )}`}
-                        >
-                          {r.priority}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => void handleDeleteReminder(r.id)}
-                          aria-label="Delete reminder"
-                          className="cursor-pointer rounded-lg p-1.5 text-slate-500 hover:bg-slate-800 hover:text-rose-400"
-                        >
-                          <Trash2 className="h-4 w-4" />
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
-                {reminders.length === 0 && (
-                  <p className="rounded-2xl border border-dashed border-slate-800 py-10 text-center text-sm text-slate-500">
-                    No reminders saved yet. Add your first task above.
-                  </p>
-                )}
-              </div>
-            </div>
+            <ActivitiesTasksHub
+              reminders={reminders}
+              goals={goals}
+              onAddTask={handleAddStructuredTask}
+              onToggleTask={handleToggleReminder}
+              onUpdateTaskProgress={handleUpdateTaskProgress}
+              onDeleteTask={handleDeleteTaskWithFeedback}
+            />
           )}
 
           {/* TAB 4: FITNESS COACH & NOTHING SMARTWATCH ANALYTICS */}
@@ -2908,6 +2950,24 @@ export default function App() {
               onCopyWithFeedback={copyWithFeedback}
               copiedKey={copiedKey}
               onRunSkillInAssistant={handleLaunchSkillInAssistant}
+              onNotify={(msg, isError) => {
+                if (isError) {
+                  setAlertMessage(msg);
+                } else {
+                  setAlertMessage(null);
+                  setStatusMessage(msg);
+                }
+              }}
+            />
+          )}
+
+          {/* TAB 9: YOUTUBE VIDEO STUDIO */}
+          {activeTab === 'studio' && (
+            <VideoStudioHub
+              onFetchStoryboard={handleFetchVideoStoryboard}
+              onGenerateNativeAiVideo={handleGenerateNativeAiVideo}
+              onCopyWithFeedback={copyWithFeedback}
+              copiedKey={copiedKey}
               onNotify={(msg, isError) => {
                 if (isError) {
                   setAlertMessage(msg);

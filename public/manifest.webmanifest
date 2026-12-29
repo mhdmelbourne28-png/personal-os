@@ -44,6 +44,18 @@
       "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192" }]
     },
     {
+      "name": "Activities & Tasks",
+      "short_name": "Tasks",
+      "url": "/?tab=reminders",
+      "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192" }]
+    },
+    {
+      "name": "YouTube Video Studio",
+      "short_name": "Studio",
+      "url": "/?tab=studio",
+      "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192" }]
+    },
+    {
       "name": "Fitness Coach",
       "short_name": "Fitness",
       "url": "/?tab=health",

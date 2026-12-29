@@ -190,6 +190,8 @@ test('HTTP server: health, contracts, fail-closed auth, webhook handshakes, and 
       ['POST', '/api/integrations/health-connect/phone-sync'],
       ['POST', '/api/integrations/events/simulate'],
       ['GET', '/api/mobile/widget-snapshot'],
+      ['POST', '/api/studio/video/storyboard'],
+      ['POST', '/api/studio/video/generate'],
     ]) {
       const r = await fetch(`${srv.baseUrl}${protectedPath}`, {
         method,
@@ -198,6 +200,14 @@ test('HTTP server: health, contracts, fail-closed auth, webhook handshakes, and 
       });
       assert.equal(r.status, 401, `${method} ${protectedPath} must reject missing Bearer Firebase token`);
     }
+
+    // 5b. Public Video Studio capabilities contract
+    const studioCapRes = await fetch(`${srv.baseUrl}/api/studio/video/capabilities`);
+    assert.equal(studioCapRes.status, 200);
+    const studioCaps = await studioCapRes.json();
+    assert.equal(studioCaps.nativeVideoModel, 'gemini-omni-1.2-flash');
+    assert.equal(studioCaps.googleFlowPublicApiAvailable, false);
+    assert.equal(studioCaps.featuredVideoUrl, '/media/lord_shiva_teaser_30s.mp4');
 
     // 6. Hosted Streamable HTTP /mcp tool list + tool calls
     const listRes = await fetch(`${srv.baseUrl}/mcp`, {
@@ -423,4 +433,16 @@ test('Phase 5A PWA assets and Phase 5B Android Companion Health Connect & Glance
   assert.match(androidManifest, /com\.google\.android\.apps\.healthdata/);
   assert.match(androidManifest, /PersonalOsWidgetReceiver/);
   assert.doesNotMatch(androidManifest, /fitness\.googleapis\.com|com\.google\.android\.gms\.fitness/);
+
+  // Video Studio media assets & PWA shortcuts
+  const shortcutUrls = (manifest.shortcuts || []).map((s) => s.url);
+  assert.ok(shortcutUrls.includes('/?tab=reminders'), 'PWA manifest must include Tasks shortcut');
+  assert.ok(shortcutUrls.includes('/?tab=studio'), 'PWA manifest must include Video Studio shortcut');
+
+  const mp4Bytes = fs.readFileSync(path.join(ROOT, 'public/media/lord_shiva_teaser_30s.mp4'));
+  assert.equal(mp4Bytes.subarray(4, 8).toString('ascii'), 'ftyp', 'Teaser MP4 must have valid ISO BMFF ftyp box');
+  assert.ok(mp4Bytes.length > 500_000, 'Teaser MP4 must be non-trivial video file');
+
+  const posterBytes = fs.readFileSync(path.join(ROOT, 'public/media/lord_shiva_poster.jpg'));
+  assert.deepEqual(Array.from(posterBytes.subarray(0, 2)), [0xff, 0xd8], 'Poster must be valid JPEG');
 });

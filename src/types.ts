@@ -245,4 +245,5 @@ export type NavTab =
   | 'health'
   | 'goals'
   | 'automations'
-  | 'skill';
+  | 'skill'
+  | 'studio';
