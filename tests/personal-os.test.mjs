@@ -184,17 +184,19 @@ test('HTTP server: health, contracts, fail-closed auth, webhook handshakes, and 
     assert.equal(liveAutoJson.event.accountSlot, 2);
 
     // 5. Protected Firebase endpoints reject unauthenticated calls
-    for (const protectedPath of [
-      '/api/assistant/run',
-      '/api/integrations/health-connect/verify-selftest',
-      '/api/integrations/events/simulate',
+    for (const [method, protectedPath] of [
+      ['POST', '/api/assistant/run'],
+      ['POST', '/api/integrations/health-connect/verify-selftest'],
+      ['POST', '/api/integrations/health-connect/phone-sync'],
+      ['POST', '/api/integrations/events/simulate'],
+      ['GET', '/api/mobile/widget-snapshot'],
     ]) {
       const r = await fetch(`${srv.baseUrl}${protectedPath}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: '{}',
+        method,
+        headers: method === 'POST' ? { 'Content-Type': 'application/json' } : undefined,
+        body: method === 'POST' ? '{}' : undefined,
       });
-      assert.equal(r.status, 401, `${protectedPath} must reject missing Bearer Firebase token`);
+      assert.equal(r.status, 401, `${method} ${protectedPath} must reject missing Bearer Firebase token`);
     }
 
     // 6. Hosted Streamable HTTP /mcp tool list + tool calls
@@ -392,4 +394,33 @@ test('Antigravity plugin bundle, skills, rules budget, and secret hygiene', () =
   const rulesText = fs.readFileSync(path.join(ROOT, 'firestore.rules'), 'utf8');
   assert.match(rulesText, /match \/\{document=\*\*\}\s*\{[\s\S]*allow read, write: if false;/);
   assert.match(rulesText, /ownerId/);
+});
+
+test('Phase 5A PWA assets and Phase 5B Android Companion Health Connect & Glance integrity', () => {
+  // Valid W3C PWA manifest & real PNG headers
+  const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'public/manifest.webmanifest'), 'utf8'));
+  assert.equal(manifest.display, 'standalone');
+  assert.ok(Array.isArray(manifest.icons) && manifest.icons.length >= 3);
+  for (const pngFile of ['public/icons/icon-192.png', 'public/icons/icon-512.png']) {
+    const bytes = fs.readFileSync(path.join(ROOT, pngFile));
+    assert.deepEqual(Array.from(bytes.subarray(0, 4)), [0x89, 0x50, 0x4e, 0x47], `${pngFile} must be PNG`);
+  }
+  const swText = fs.readFileSync(path.join(ROOT, 'public/sw.js'), 'utf8');
+  assert.match(swText, /\/api\//);
+  assert.match(swText, /\/mcp/);
+
+  // Android Companion Manifest enforces official Health Connect (zero deprecated Google Fit)
+  const androidManifest = fs.readFileSync(
+    path.join(ROOT, 'android-companion/app/src/main/AndroidManifest.xml'),
+    'utf8'
+  );
+  assert.match(androidManifest, /android\.permission\.health\.READ_SLEEP/);
+  assert.match(androidManifest, /android\.permission\.health\.READ_RESTING_HEART_RATE/);
+  assert.match(androidManifest, /android\.permission\.health\.READ_STEPS/);
+  assert.match(androidManifest, /android\.permission\.health\.READ_HEALTH_DATA_IN_BACKGROUND/);
+  assert.match(androidManifest, /androidx\.health\.ACTION_SHOW_PERMISSIONS_RATIONALE/);
+  assert.match(androidManifest, /android\.intent\.action\.VIEW_PERMISSION_USAGE/);
+  assert.match(androidManifest, /com\.google\.android\.apps\.healthdata/);
+  assert.match(androidManifest, /PersonalOsWidgetReceiver/);
+  assert.doesNotMatch(androidManifest, /fitness\.googleapis\.com|com\.google\.android\.gms\.fitness/);
 });

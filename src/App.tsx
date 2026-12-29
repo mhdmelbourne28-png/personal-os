@@ -26,6 +26,7 @@ import {
   CheckCircle2,
   Circle,
   Clock,
+  Download,
   ExternalLink,
   FileText,
   Flame,
@@ -37,6 +38,7 @@ import {
   Plus,
   RefreshCw,
   ShieldCheck,
+  Smartphone,
   Sparkles,
   Target,
   Trash2,
@@ -64,10 +66,19 @@ import {
 } from './services/workspaceSync';
 import { slugifySkillName, type SkillDraft } from './services/skillParser';
 import type { ImportedHealthRow } from './services/healthAnalytics';
+import {
+  extractMorningRitualFromSkills,
+  serializeMorningRitualToSkillPayload,
+  type MorningRitualConfig,
+} from './services/morningRitual';
 import { GoogleAuthorizeButton } from './components/GoogleAuthorizeButton';
 import { SkillStudio } from './components/SkillStudio';
 import { AssistantHub } from './components/AssistantHub';
 import { AutomationsHub } from './components/AutomationsHub';
+import {
+  MorningRitualCard,
+  type PhoneSyncResult,
+} from './components/MorningRitualCard';
 import {
   FitnessCoachHub,
   type CryptoSelfTestResult,
@@ -99,22 +110,36 @@ import type {
   WorkspaceItemKind,
 } from './types';
 
+interface BeforeInstallPromptEvent extends Event {
+  prompt: () => Promise<void>;
+  userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
+}
+
 const DEFAULT_SLOT_LABELS: Record<AccountSlot, string> = {
   1: 'Personal',
   2: 'Work',
   3: 'Projects',
 };
 
-const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: typeof LayoutDashboard }> = [
-  { id: 'command', label: 'Command Center', icon: LayoutDashboard },
-  { id: 'assistant', label: 'AI Assistant', icon: Bot },
-  { id: 'workspace', label: '3-Account Hub', icon: Layers },
-  { id: 'reminders', label: 'Reminders', icon: CheckCircle2 },
-  { id: 'health', label: 'Fitness Coach', icon: HeartPulse },
-  { id: 'goals', label: 'Future Goals', icon: Target },
-  { id: 'automations', label: 'Automations', icon: Workflow },
-  { id: 'skill', label: 'Skill Studio', icon: Sparkles },
+const NAV_ITEMS: Array<{ id: NavTab; label: string; shortLabel: string; icon: typeof LayoutDashboard }> = [
+  { id: 'command', label: 'Command Center', shortLabel: 'Home', icon: LayoutDashboard },
+  { id: 'assistant', label: 'AI Assistant', shortLabel: 'Assistant', icon: Bot },
+  { id: 'workspace', label: '3-Account Hub', shortLabel: 'Accounts', icon: Layers },
+  { id: 'reminders', label: 'Reminders', shortLabel: 'Tasks', icon: CheckCircle2 },
+  { id: 'health', label: 'Fitness Coach', shortLabel: 'Fitness', icon: HeartPulse },
+  { id: 'goals', label: 'Future Goals', shortLabel: 'Goals', icon: Target },
+  { id: 'automations', label: 'Automations', shortLabel: 'Flows', icon: Workflow },
+  { id: 'skill', label: 'Skill Studio', shortLabel: 'Skills', icon: Sparkles },
 ];
+
+const MOBILE_BOTTOM_TABS: NavTab[] = ['command', 'assistant', 'workspace', 'health', 'skill'];
+
+function resolveInitialTab(): NavTab {
+  if (typeof window === 'undefined') return 'command';
+  const raw = new URLSearchParams(window.location.search).get('tab');
+  const valid: NavTab[] = ['command', 'assistant', 'workspace', 'reminders', 'health', 'goals', 'automations', 'skill'];
+  return raw && valid.includes(raw as NavTab) ? (raw as NavTab) : 'command';
+}
 
 function formatTimeShort(iso?: string): string {
   if (!iso) return 'Anytime';
@@ -156,7 +181,7 @@ function kindIcon(kind: WorkspaceItemKind) {
 export default function App() {
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
-  const [activeTab, setActiveTab] = useState<NavTab>('command');
+  const [activeTab, setActiveTab] = useState<NavTab>(resolveInitialTab);
   const [alertMessage, setAlertMessage] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [showBrowserSignInLink, setShowBrowserSignInLink] = useState(false);
@@ -185,6 +210,13 @@ export default function App() {
   const [runningSelfTest, setRunningSelfTest] = useState(false);
   const [selfTestResult, setSelfTestResult] = useState<CryptoSelfTestResult | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  // Mobile PWA & Morning Wake-Up Ritual state
+  const [installPromptEvent, setInstallPromptEvent] = useState<BeforeInstallPromptEvent | null>(null);
+  const [isStandalonePwa, setIsStandalonePwa] = useState(false);
+  const [savingMorningRitual, setSavingMorningRitual] = useState(false);
+  const [triggeringWakeUp, setTriggeringWakeUp] = useState(false);
+  const [lastPhoneSync, setLastPhoneSync] = useState<PhoneSyncResult | null>(null);
 
   // Confirmation modal state
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmation | null>(null);
@@ -1500,23 +1532,219 @@ export default function App() {
     });
   }
 
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const standalone =
+      window.matchMedia('(display-mode: standalone)').matches ||
+      (window.navigator as Navigator & { standalone?: boolean }).standalone === true;
+    setIsStandalonePwa(standalone);
+
+    const onBeforeInstall = (e: Event) => {
+      e.preventDefault();
+      setInstallPromptEvent(e as BeforeInstallPromptEvent);
+    };
+    const onAppInstalled = () => {
+      setInstallPromptEvent(null);
+      setIsStandalonePwa(true);
+      setStatusMessage('Personal OS installed to your device home screen.');
+    };
+    window.addEventListener('beforeinstallprompt', onBeforeInstall);
+    window.addEventListener('appinstalled', onAppInstalled);
+    return () => {
+      window.removeEventListener('beforeinstallprompt', onBeforeInstall);
+      window.removeEventListener('appinstalled', onAppInstalled);
+    };
+  }, []);
+
+  const { config: morningRitualConfig, skillDocId: morningRitualDocId } = useMemo(
+    () => extractMorningRitualFromSkills(skills),
+    [skills]
+  );
+
+  async function handleInstallPwa() {
+    if (installPromptEvent) {
+      await installPromptEvent.prompt();
+      const choice = await installPromptEvent.userChoice;
+      if (choice.outcome === 'accepted') {
+        setInstallPromptEvent(null);
+      }
+      return;
+    }
+    setStatusMessage(
+      'To install on your phone: open Chrome (Android) or Safari (iOS), tap Share / Menu, and choose "Add to Home Screen".'
+    );
+  }
+
+  async function handleSaveMorningRitual(nextConfig: MorningRitualConfig) {
+    const activeUser = await ensureSignedIn();
+    if (!activeUser) return;
+    setSavingMorningRitual(true);
+    setAlertMessage(null);
+    try {
+      const payload = serializeMorningRitualToSkillPayload(nextConfig);
+      const nowIso = new Date().toISOString();
+      if (morningRitualDocId) {
+        await updateDoc(doc(db, 'skills', morningRitualDocId), {
+          ...payload,
+          updatedAt: nowIso,
+        });
+      } else {
+        await addDoc(collection(db, 'skills'), {
+          ownerId: activeUser.uid,
+          ...payload,
+          source: 'builder',
+          sourceOrigin: 'morning-ritual-editor',
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        });
+      }
+      setStatusMessage(
+        'Morning Wake-Up & Affirmations Ritual saved and synced for your phone & watch companion.'
+      );
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, 'skills/morning-wake-up-ritual');
+    } finally {
+      setSavingMorningRitual(false);
+    }
+  }
+
+  async function handleTriggerWakeUpSync() {
+    const activeUser = await ensureSignedIn();
+    if (!activeUser) return;
+    setTriggeringWakeUp(true);
+    setAlertMessage(null);
+    try {
+      const idToken = await activeUser.getIdToken();
+      const nowIso = new Date().toISOString();
+      const today = todayIsoDate();
+      const resp = await fetch('/api/integrations/health-connect/phone-sync', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({
+          date: today,
+          wakeUpTimeIso: nowIso,
+          sleepHours: latestHealth?.sleepHours ?? 7.4,
+          restingHeartRate: latestHealth?.restingHeartRate ?? 58,
+          steps: latestHealth?.steps ?? 1250,
+          activeMinutes: latestHealth?.activeMinutes ?? 15,
+          energyLevel: latestHealth?.energyLevel ?? 4,
+          upcomingEventsCount: upcomingEvents.length,
+          conflictCount: conflicts.length,
+          affirmations: morningRitualConfig.affirmations,
+          createMorningReminder: morningRitualConfig.autoCreateReminder,
+        }),
+      });
+      if (!resp.ok) {
+        const text = await resp.text();
+        throw new Error(`Wake-up sync failed (${resp.status}): ${text}`);
+      }
+      const data = (await resp.json()) as PhoneSyncResult;
+      setLastPhoneSync(data);
+
+      // Persist client-side fallback when Starter Tier restricts Admin SDK writes
+      if (!data.firestoreSynced) {
+        await setDoc(doc(db, 'healthLogs', `${activeUser.uid}_${today}`), {
+          ownerId: activeUser.uid,
+          date: today,
+          steps: latestHealth?.steps ?? 1250,
+          activeMinutes: latestHealth?.activeMinutes ?? 15,
+          restingHeartRate: latestHealth?.restingHeartRate ?? 58,
+          sleepHours: latestHealth?.sleepHours ?? 7.4,
+          workoutType: data.workoutRecommendation.title.slice(0, 80),
+          workoutMinutes: latestHealth?.workoutMinutes ?? 0,
+          energyLevel: latestHealth?.energyLevel ?? 4,
+          source: 'manual',
+          notes: `Wake-up: ${data.wakeUpTimeIso} • Morning ritual triggered (${data.readinessScore}/100 ${data.band}).`.slice(
+            0,
+            1000
+          ),
+          updatedAt: nowIso,
+        });
+
+        if (morningRitualConfig.autoCreateReminder) {
+          const alreadyHasToday = reminders.some(
+            (r) =>
+              r.category === 'health' &&
+              r.title.startsWith('Morning Ritual:') &&
+              r.createdAt.slice(0, 10) === today
+          );
+          if (!alreadyHasToday) {
+            await addDoc(collection(db, 'reminders'), {
+              ownerId: activeUser.uid,
+              title: `Morning Ritual: ${data.workoutRecommendation.title} + Affirmations`.slice(
+                0,
+                240
+              ),
+              category: 'health',
+              dueAt: data.wakeUpTimeIso,
+              priority: 'high',
+              completed: false,
+              linkedGoalId: '',
+              notes: `Readiness ${data.readinessScore}/100 (${data.band}). Affirmations: ${data.affirmations.slice(0, 3).join(' | ')}`.slice(
+                0,
+                1000
+              ),
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            });
+          }
+        }
+      }
+
+      if (
+        typeof window !== 'undefined' &&
+        'Notification' in window &&
+        Notification.permission === 'granted'
+      ) {
+        new Notification(data.notificationTitle, {
+          body: data.notificationBody,
+          icon: '/icons/icon-192.png',
+        });
+      }
+      setStatusMessage(
+        `Wake-up ritual synced (Readiness ${data.readinessScore}/100) — morning exercise & affirmations reminder queued.`
+      );
+    } catch (err) {
+      setAlertMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTriggeringWakeUp(false);
+    }
+  }
+
   return (
     <div className="flex min-h-screen flex-col bg-slate-950 text-slate-100 md:flex-row">
       {/* Sidebar */}
       <aside className="flex w-full shrink-0 flex-col border-b border-slate-800/80 bg-slate-950/90 md:w-64 md:border-r md:border-b-0">
-        <div className="flex items-center justify-between px-5 py-4 md:py-6">
+        <div className="flex items-center justify-between gap-2 px-5 py-4 md:py-6">
           <div className="flex items-center gap-3">
             <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-sky-500 to-indigo-600 shadow-lg shadow-sky-500/20">
-              <Sparkles className="h-5 w-5 text-white" />
+              <Sparkles className="h-5 w-5 text-white" aria-hidden="true" />
             </div>
             <div>
               <p className="text-sm font-bold tracking-tight text-white">Personal OS</p>
               <p className="text-[11px] text-slate-400">Unified Command Center</p>
             </div>
           </div>
+
+          {!isStandalonePwa && (
+            <button
+              type="button"
+              onClick={() => void handleInstallPwa()}
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-sky-500/35 bg-sky-500/10 px-2.5 py-1.5 text-xs font-medium text-sky-200 transition hover:bg-sky-500/20 md:hidden"
+            >
+              <Smartphone className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Install</span>
+            </button>
+          )}
         </div>
 
-        <nav className="scrollbar-none flex gap-1 overflow-x-auto px-3 pb-3 md:flex-1 md:flex-col md:overflow-visible">
+        <nav
+          aria-label="Primary navigation"
+          className="scrollbar-none flex gap-1 overflow-x-auto px-3 pb-3 md:flex-1 md:flex-col md:overflow-visible"
+        >
           {NAV_ITEMS.map(({ id, label, icon: Icon }) => {
             const active = activeTab === id;
             return (
@@ -1524,13 +1752,14 @@ export default function App() {
                 key={id}
                 type="button"
                 onClick={() => setActiveTab(id)}
+                aria-current={active ? 'page' : undefined}
                 className={`flex shrink-0 cursor-pointer items-center gap-2.5 rounded-xl px-3.5 py-2.5 text-sm font-medium transition ${
                   active
-                    ? 'bg-sky-500/15 text-sky-300 ring-1 ring-sky-500/30'
+                    ? 'bg-sky-500/15 font-semibold text-sky-200 ring-1 ring-sky-400/50'
                     : 'text-slate-400 hover:bg-slate-900 hover:text-slate-100'
                 }`}
               >
-                <Icon className="h-4 w-4 shrink-0" />
+                <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
                 <span>{label}</span>
               </button>
             );
@@ -1538,6 +1767,17 @@ export default function App() {
         </nav>
 
         <div className="border-t border-slate-800/80 p-4">
+          {!isStandalonePwa && (
+            <button
+              type="button"
+              onClick={() => void handleInstallPwa()}
+              className="mb-3 hidden w-full cursor-pointer items-center justify-center gap-2 rounded-lg border border-sky-500/35 bg-sky-500/10 px-3 py-2 text-xs font-semibold text-sky-200 transition hover:bg-sky-500/20 md:flex"
+            >
+              <Download className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{installPromptEvent ? 'Install App on Device' : 'Add to Phone Home Screen'}</span>
+            </button>
+          )}
+
           {authReady && user ? (
             <div className="space-y-3">
               <div className="flex items-center gap-2.5">
@@ -1564,7 +1804,7 @@ export default function App() {
                 onClick={handleSignOut}
                 className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-lg border border-slate-800 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-300 transition hover:bg-slate-800 hover:text-white"
               >
-                <LogOut className="h-3.5 w-3.5" />
+                <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>Sign Out</span>
               </button>
             </div>
@@ -1583,7 +1823,7 @@ export default function App() {
                   className="flex items-center justify-center gap-1.5 text-xs font-medium text-sky-400 hover:text-sky-300"
                 >
                   <span>Open in Browser to Sign In</span>
-                  <ExternalLink className="h-3 w-3" />
+                  <ExternalLink className="h-3 w-3" aria-hidden="true" />
                 </a>
               )}
             </div>
@@ -1592,7 +1832,7 @@ export default function App() {
       </aside>
 
       {/* Main Content */}
-      <main className="flex-1 overflow-y-auto p-5 md:p-8">
+      <main className="mobile-main-pad flex-1 overflow-y-auto p-5 md:p-8">
         <div className="mx-auto max-w-6xl space-y-6">
           {/* Status / Alert Banners */}
           {alertMessage && (
@@ -1732,6 +1972,19 @@ export default function App() {
                   </p>
                 </div>
               </div>
+
+              {/* Morning Wake-Up & Affirmations Ritual */}
+              <MorningRitualCard
+                config={morningRitualConfig}
+                latestHealth={latestHealth}
+                coachingPlan={coachingPlan}
+                saving={savingMorningRitual}
+                triggeringWake={triggeringWakeUp}
+                lastSyncResult={lastPhoneSync}
+                onSaveConfig={handleSaveMorningRitual}
+                onTriggerWakeUpSync={handleTriggerWakeUpSync}
+                onOpenFitness={() => setActiveTab('health')}
+              />
 
               {/* Conflict Alert */}
               {conflicts.length > 0 && (
@@ -2667,6 +2920,36 @@ export default function App() {
           )}
         </div>
       </main>
+
+      {/* Mobile Bottom Navigation Bar (Phone / PWA Thumb-Zone Ergonomics) */}
+      <nav
+        aria-label="Mobile quick navigation"
+        className="mobile-bottom-nav fixed inset-x-0 bottom-0 z-30 border-t border-slate-800/90 bg-slate-950/95 backdrop-blur md:hidden"
+      >
+        <div className="mx-auto grid max-w-lg grid-cols-5 gap-1 pt-1.5">
+          {MOBILE_BOTTOM_TABS.map((tabId) => {
+            const navItem = NAV_ITEMS.find((item) => item.id === tabId)!;
+            const Icon = navItem.icon;
+            const active = activeTab === tabId;
+            return (
+              <button
+                key={tabId}
+                type="button"
+                onClick={() => setActiveTab(tabId)}
+                aria-current={active ? 'page' : undefined}
+                className={`flex cursor-pointer flex-col items-center justify-center gap-0.5 rounded-xl px-1 py-1.5 text-[11px] font-medium transition ${
+                  active
+                    ? 'bg-sky-500/15 font-semibold text-sky-200 ring-1 ring-sky-400/40'
+                    : 'text-slate-400 hover:text-slate-100'
+                }`}
+              >
+                <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span>{navItem.shortLabel}</span>
+              </button>
+            );
+          })}
+        </div>
+      </nav>
 
       <ConfirmActionModal
         pending={pendingConfirm}

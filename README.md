@@ -129,7 +129,11 @@ npm run build
 npm start
 ```
 
-### 2. Installing the Portable Antigravity Plugin
+### 2. Installing on Your Phone (PWA + Native Android Companion & Widget — $0)
+- **Installable Phone Web App (PWA):** Open https://my-personal-os.cloud.run in Android Chrome or iOS Safari and tap **Install / Add to Home Screen**. Includes mobile bottom navigation, safe-area insets, and the **Morning Wake-Up & Affirmations Ritual** card synced in real time.
+- **Native Android Companion + Home-Screen Widget (`android-companion/`):** Kotlin + Jetpack Compose + **Android Health Connect (`1.1.0`)** + **Jetpack Glance (`1.1.1`)** + **WorkManager**. Detects your Nothing Smartwatch's exact sleep `endTime` locally on-device (no Google Cloud billing needed), fires a Watch-mirrored Morning Exercise + Affirmations notification once per morning, and renders a live Home-Screen Dashboard Widget. GitHub Actions CI automatically builds and attaches `personal-os-companion-debug-apk` on every push.
+
+### 3. Installing the Portable Antigravity Plugin
 Copy or link [personal-os-plugin/](./personal-os-plugin/) into your Antigravity customization root (`.agents/plugins/personal-os/`):
 ```text
 personal-os-plugin/
@@ -144,7 +148,7 @@ personal-os-plugin/
     └── index.mjs             # Zero-dependency 8-tool local stdio fallback
 ```
 
-### 3. Production Secrets (Optional Upgrade Beyond Starter Tier)
+### 4. Production Secrets (Optional Upgrade Beyond Starter Tier)
 Everything runs for $0 on Google Cloud Starter Tier out of the box. To unlock live server-side Gemini coaching and unattended cloud webhooks on a billed GCP project, mount these via **Secret Manager**:
 - `GEMINI_API_KEY` — Enables Gemini structured JSON coaching & assistant planning
 - `HEALTH_WEBHOOK_BEARER_SECRET` — Enables live Google Health API v4 webhook ingestion alongside Tink ECDSA P-256 verification
@@ -156,29 +160,33 @@ Everything runs for $0 on Google Cloud Starter Tier out of the box. To unlock li
 
 ```text
 .
-├── server.js                         # Express 5 API, Gemini/deterministic coach, Tink ECDSA & Bearer webhooks, Streamable HTTP /mcp
+├── server.js                         # Express 5 API, Gemini/deterministic coach, Tink ECDSA & Bearer webhooks, phone-sync, /mcp
 ├── firestore.rules                   # 4/5 audited deny-by-default Firestore Enterprise rules
 ├── firebase-blueprint.json           # Canonical schema across all 6 flat collections
+├── public/                           # PWA manifest.webmanifest, network-first sw.js, and 4 PNG/SVG icons
 ├── src/
-│   ├── App.tsx                       # Unified Command Center, Auth, 3-Account Hub, Auto-Sync Pulse & real-time Firestore state
+│   ├── App.tsx                       # Unified Command Center, PWA mobile bottom nav, Auto-Sync Pulse & Firestore state
 │   ├── firebase.ts                   # Named Firestore Enterprise DB initialization & structured error telemetry
 │   ├── types.ts                      # Strict TypeScript interfaces across all modules
 │   ├── services/
 │   │   ├── googleAuth.ts             # In-memory 3-slot GSI OAuth token manager
 │   │   ├── workspaceSync.ts          # Gmail, Calendar, Meet, Drive, Tasks sync + conflict & free-slot math + Gmail drafts
+│   │   ├── morningRitual.ts          # Customizable Morning Wake-Up & Affirmations Ritual synced to Firestore skills
 │   │   ├── skillParser.ts            # Bidirectional SKILL.md & Gemini Gem compiler
 │   │   ├── automationBlueprints.ts   # Workspace Studio flows, Gemini Tasks & Personal Gmail Apps Script generator
 │   │   └── healthAnalytics.ts        # 7/30-day biometric trends, rolling deltas, recovery alerts & CSV/JSON importer
 │   └── components/
+│       ├── MorningRitualCard.tsx     # Daily affirmations checklist, Read Aloud audio & Watch wake-up trigger preview
 │       ├── AssistantHub.tsx          # Proactive AI Assistant, free-slot scheduler & 1-click Gmail draft queue
 │       ├── AutomationsHub.tsx        # Workspace Studio blueprints, Apps Script exporter & webhook simulator
 │       ├── FitnessCoachHub.tsx       # Accessible SVG trend charts, Watch CSV/JSON bulk importer & Tink ECDSA self-test UI
 │       ├── SkillStudio.tsx           # Skill builder, GitHub/paste/file importer & multi-account Gemini/Antigravity exporter
 │       ├── ConfirmActionModal.tsx    # Human-in-the-loop mutation approval dialog
 │       └── GoogleAuthorizeButton.tsx # Accessible slot-aware Google Sign-In button
+├── android-companion/                # Native Kotlin Android app (Health Connect 1.1.0 + WorkManager + Jetpack Glance widget)
 ├── personal-os-plugin/               # Distributable Antigravity plugin bundle
 ├── .agents/skills/                   # Workspace-level personal-os-orchestrator SKILL.md
-├── tests/personal-os.test.mjs        # Zero-dependency Node test suite (crypto, MCP, fail-closed auth, plugin hygiene)
-├── .github/workflows/ci.yml          # GitHub Actions CI pipeline
+├── tests/personal-os.test.mjs        # Zero-dependency Node test suite (crypto, MCP, PWA, Android manifest & secret hygiene)
+├── .github/workflows/ci.yml          # GitHub Actions CI pipeline (Web/API/Rules + Android APK artifact build)
 └── ORCHESTRATION_GUIDE.md            # Career & architecture mastery playbook
 ```

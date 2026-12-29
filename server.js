@@ -784,6 +784,283 @@ app.get('/api/integrations/health-connect/events', requireFirebaseAuth, (_req, r
   res.json({ events: recentWebhookEvents });
 });
 
+const DEFAULT_SERVER_AFFIRMATIONS = [
+  'I wake up focused, energized, and in full command of my day.',
+  'My body grows stronger and more resilient with every workout I complete.',
+  'I architect high-leverage AI systems with clarity, discipline, and curiosity.',
+  'I protect my deep-work hours and move my long-term goals forward today.',
+  'I show up calm, decisive, and grateful across every role I hold.',
+];
+
+function extractAffirmationsFromSkillInstructions(instructions = '') {
+  const marker = String(instructions).match(/<!--\s*ritual-json:(\{[\s\S]*?\})\s*-->/);
+  if (marker) {
+    try {
+      const parsed = JSON.parse(marker[1]);
+      if (Array.isArray(parsed.affirmations) && parsed.affirmations.length > 0) {
+        return parsed.affirmations
+          .map((a) => String(a || '').trim().slice(0, 180))
+          .filter(Boolean)
+          .slice(0, 10);
+      }
+    } catch {
+      // Fallback to default affirmations
+    }
+  }
+  return [...DEFAULT_SERVER_AFFIRMATIONS];
+}
+
+/**
+ * Authenticated Android Companion App & PWA Wake-Up Sync Endpoint.
+ * Receives on-device Android Health Connect readings (SleepSessionRecord endTime,
+ * RestingHeartRateRecord, StepsRecord), computes readiness + workout + affirmations,
+ * persists verified nothing_watch_health_connect metrics via Admin SDK when available,
+ * and returns a ready-to-display Watch-mirrored morning notification payload.
+ */
+app.post('/api/integrations/health-connect/phone-sync', requireFirebaseAuth, async (req, res) => {
+  const uid = req.user.uid;
+  const nowIso = new Date().toISOString();
+  const rawDate = String(req.body?.date || '').trim();
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : nowIso.slice(0, 10);
+  const rawWake = String(req.body?.wakeUpTimeIso || '').trim();
+  const wakeUpTimeIso =
+    rawWake && Number.isFinite(Date.parse(rawWake)) ? new Date(rawWake).toISOString() : nowIso;
+
+  const sleepHours = Math.max(0, Math.min(24, Number(req.body?.sleepHours) || 7.4));
+  const restingHeartRate = Math.max(
+    30,
+    Math.min(220, Math.round(Number(req.body?.restingHeartRate) || 58))
+  );
+  const steps = Math.max(0, Math.min(200000, Math.round(Number(req.body?.steps) || 1250)));
+  const activeMinutes = Math.max(
+    0,
+    Math.min(1440, Math.round(Number(req.body?.activeMinutes) || 15))
+  );
+  const workoutMinutes = Math.max(
+    0,
+    Math.min(1440, Math.round(Number(req.body?.workoutMinutes) || 0))
+  );
+  const energyLevel = Math.max(1, Math.min(5, Math.round(Number(req.body?.energyLevel) || 4)));
+
+  const plan = buildDeterministicCoachingPlan({
+    latestHealth: { sleepHours, restingHeartRate, energyLevel, steps },
+    upcomingEventsCount: Math.max(0, Number(req.body?.upcomingEventsCount) || 0),
+    conflictCount: Math.max(0, Number(req.body?.conflictCount) || 0),
+  });
+
+  // Pull user's saved Morning Affirmations from Firestore skills if accessible, else client/default
+  let affirmations = Array.isArray(req.body?.affirmations)
+    ? req.body.affirmations
+        .map((a) => String(a || '').trim().slice(0, 180))
+        .filter(Boolean)
+        .slice(0, 10)
+    : [];
+
+  let firestoreSynced = false;
+  try {
+    if (affirmations.length === 0) {
+      const skillSnap = await adminDb
+        .collection('skills')
+        .where('ownerId', '==', uid)
+        .where('slug', '==', 'morning-wake-up-ritual')
+        .limit(1)
+        .get();
+      if (!skillSnap.empty) {
+        affirmations = extractAffirmationsFromSkillInstructions(
+          skillSnap.docs[0].data()?.instructions
+        );
+      }
+    }
+  } catch {
+    // Non-blocking fallback when Admin read is unavailable on restricted tiers
+  }
+  if (affirmations.length === 0) {
+    affirmations = [...DEFAULT_SERVER_AFFIRMATIONS];
+  }
+
+  const wakeClock = new Date(wakeUpTimeIso).toLocaleTimeString('en-US', {
+    hour: 'numeric',
+    minute: '2-digit',
+    timeZone: 'UTC',
+  });
+  const healthLog = {
+    ownerId: uid,
+    date,
+    steps,
+    activeMinutes,
+    restingHeartRate,
+    sleepHours: Number(sleepHours.toFixed(2)),
+    workoutType: String(req.body?.workoutType || plan.workoutRecommendation.title).slice(0, 80),
+    workoutMinutes,
+    energyLevel,
+    source: 'nothing_watch_health_connect',
+    notes: `Wake-up: ${wakeUpTimeIso} (${sleepHours.toFixed(1)}h sleep, RHR ${restingHeartRate} bpm) via Android Health Connect.`,
+    updatedAt: nowIso,
+  };
+
+  try {
+    await adminDb.collection('healthLogs').doc(`${uid}_${date}`).set(healthLog, { merge: false });
+    if (req.body?.createMorningReminder !== false) {
+      const reminderId = `${uid}_wakeup_${date}`;
+      const existing = await adminDb.collection('reminders').doc(reminderId).get();
+      if (!existing.exists) {
+        await adminDb.collection('reminders').doc(reminderId).set({
+          ownerId: uid,
+          title: `Morning Ritual: ${plan.workoutRecommendation.title} + Affirmations`.slice(0, 240),
+          category: 'health',
+          dueAt: wakeUpTimeIso,
+          priority: 'high',
+          completed: false,
+          linkedGoalId: '',
+          notes: `Wake-up detected (${wakeClock} UTC) • Readiness ${plan.readinessScore}/100 (${plan.readinessBand}). Affirmations: ${affirmations.slice(0, 3).join(' | ')}`.slice(
+            0,
+            1000
+          ),
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        });
+      }
+    }
+    firestoreSynced = true;
+  } catch {
+    // Graceful preview fallback; web/Android client still receives the complete morning payload
+  }
+
+  recordWebhookEvent({
+    kind: 'phone_sync',
+    operation: 'WAKE_UP_SYNC',
+    dataType: 'sleep+hr+steps',
+    intervalCount: 1,
+    signaturePresent: false,
+  });
+
+  const leadAffirmation = affirmations[0];
+  return res.status(200).json({
+    status: 'synced',
+    date,
+    wakeUpTimeIso,
+    readinessScore: plan.readinessScore,
+    band: plan.readinessBand,
+    workoutRecommendation: plan.workoutRecommendation,
+    affirmations,
+    notificationTitle: `Good Morning • Readiness ${plan.readinessScore}/100 (${plan.readinessBand.toUpperCase()})`,
+    notificationBody: `Exercise: ${plan.workoutRecommendation.title} (${plan.workoutRecommendation.durationMinutes} min). Affirmation: "${leadAffirmation}"`,
+    firestoreSynced,
+    healthLog,
+  });
+});
+
+/**
+ * Lightweight, battery-friendly JSON snapshot for the Android Jetpack Glance Home-Screen Widget
+ * and Companion App. Strictly scoped to req.user.uid.
+ */
+app.get('/api/mobile/widget-snapshot', requireFirebaseAuth, async (req, res) => {
+  const uid = req.user.uid;
+  const nowIso = new Date().toISOString();
+
+  let latestHealth = null;
+  let nextEvent = null;
+  let openRemindersCount = 0;
+  let topGoal = null;
+  let affirmations = [...DEFAULT_SERVER_AFFIRMATIONS];
+  let wakeUpTimeIso = null;
+  let firestoreLive = false;
+
+  try {
+    const [healthSnap, itemsSnap, remindersSnap, goalsSnap, skillSnap] = await Promise.all([
+      adminDb.collection('healthLogs').where('ownerId', '==', uid).limit(30).get(),
+      adminDb.collection('workspaceItems').where('ownerId', '==', uid).limit(60).get(),
+      adminDb.collection('reminders').where('ownerId', '==', uid).limit(50).get(),
+      adminDb.collection('goals').where('ownerId', '==', uid).limit(20).get(),
+      adminDb
+        .collection('skills')
+        .where('ownerId', '==', uid)
+        .where('slug', '==', 'morning-wake-up-ritual')
+        .limit(1)
+        .get(),
+    ]);
+
+    firestoreLive = true;
+
+    const logs = healthSnap.docs
+      .map((d) => d.data())
+      .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
+    if (logs[0]) {
+      latestHealth = logs[0];
+      const wakeMatch = String(logs[0].notes || '').match(/Wake-up:\s*([^\s(]+)/);
+      if (wakeMatch && Number.isFinite(Date.parse(wakeMatch[1]))) {
+        wakeUpTimeIso = wakeMatch[1];
+      }
+    }
+
+    const nowMs = Date.now();
+    const upcomingEvents = itemsSnap.docs
+      .map((d) => d.data())
+      .filter(
+        (i) =>
+          (i.kind === 'event' || i.kind === 'meet') &&
+          i.status === 'active' &&
+          i.eventTime &&
+          Date.parse(i.eventTime) >= nowMs - 15 * 60_000
+      )
+      .sort((a, b) => Date.parse(a.eventTime) - Date.parse(b.eventTime));
+    if (upcomingEvents[0]) {
+      nextEvent = {
+        title: upcomingEvents[0].title,
+        accountLabel: upcomingEvents[0].accountLabel,
+        eventTime: upcomingEvents[0].eventTime,
+        meetLink: upcomingEvents[0].meetLink || '',
+      };
+    }
+
+    openRemindersCount = remindersSnap.docs.filter((d) => d.data()?.completed === false).length;
+
+    const activeGoals = goalsSnap.docs
+      .map((d) => d.data())
+      .filter((g) => g.status === 'active');
+    if (activeGoals[0]) {
+      topGoal = {
+        title: activeGoals[0].title,
+        nextAction: activeGoals[0].nextAction || '',
+        progress: Number(activeGoals[0].progress) || 0,
+      };
+    }
+
+    if (!skillSnap.empty) {
+      affirmations = extractAffirmationsFromSkillInstructions(
+        skillSnap.docs[0].data()?.instructions
+      );
+    }
+  } catch {
+    // Graceful fallback when running locally without Admin Firestore IAM credentials
+  }
+
+  const plan = buildDeterministicCoachingPlan({
+    latestHealth,
+    upcomingEventsCount: nextEvent ? 1 : 0,
+    openRemindersCount,
+    activeGoals: topGoal ? [topGoal] : [],
+  });
+
+  return res.status(200).json({
+    generatedAt: nowIso,
+    dashboardUrl: PUBLIC_BASE_URL,
+    userEmail: req.user.email || '',
+    firestoreLive,
+    wakeUpTimeIso,
+    readinessScore: plan.readinessScore,
+    readinessBand: plan.readinessBand,
+    sleepHours: latestHealth ? Number(latestHealth.sleepHours) : null,
+    restingHeartRate: latestHealth ? Number(latestHealth.restingHeartRate) : null,
+    steps: latestHealth ? Number(latestHealth.steps) : null,
+    workoutRecommendation: plan.workoutRecommendation,
+    nextEvent,
+    openRemindersCount,
+    topGoal,
+    affirmations,
+  });
+});
+
 app.post('/api/coach/plan', requireFirebaseAuth, async (req, res) => {
   const baseline = buildDeterministicCoachingPlan(req.body || {});
   if (!geminiClient) {
