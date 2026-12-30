@@ -1,5 +1,5 @@
 <resources>
-    <string name="app_name">Personal OS</string>
-    <string name="widget_name">Personal OS Command Widget</string>
-    <string name="widget_description">Shows your watch wake-up time, readiness score, morning affirmations, exercise focus, and 3-account schedule on your home screen.</string>
+    <string name="app_name">Aurelia OS</string>
+    <string name="widget_name">Aurelia OS Command Widget</string>
+    <string name="widget_description">Shows your watch wake-up time, readiness score, 10 HRCM™ affirmations, Surya Namskar workout focus, and 3-account schedule on your home screen.</string>
 </resources>

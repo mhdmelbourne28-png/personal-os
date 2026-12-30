@@ -79,7 +79,7 @@ private fun PersonalOsWidgetContent(state: WidgetDashboardState) {
         ) {
             Column(modifier = GlanceModifier.defaultWeight()) {
                 Text(
-                    text = "Personal OS",
+                    text = "Aurelia OS",
                     style = TextStyle(color = textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold),
                 )
                 Text(

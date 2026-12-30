@@ -402,9 +402,9 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         val provider = ComponentName(this, PersonalOsWidgetReceiver::class.java)
         if (manager.isRequestPinAppWidgetSupported) {
             manager.requestPinAppWidget(provider, null, null)
-            statusBanner = "Confirm the Android prompt to pin Personal OS to your home screen."
+            statusBanner = "Confirm the Android prompt to pin Aurelia OS to your home screen."
         } else {
-            statusBanner = "Long-press your home screen -> Widgets -> Personal OS Command Widget."
+            statusBanner = "Long-press your home screen -> Widgets -> Aurelia OS Command Widget."
         }
     }
 
@@ -572,7 +572,7 @@ private fun HomeCommandTab(
         letterSpacing = 1.4.sp,
     )
     Text(
-        text = "Personal OS",
+        text = "Aurelia OS",
         style = MaterialTheme.typography.headlineMedium,
         fontWeight = FontWeight.Bold,
         color = AlabasterInk,
@@ -623,7 +623,7 @@ private fun HomeCommandTab(
             modifier = Modifier.fillMaxWidth(),
             colors = ButtonDefaults.buttonColors(containerColor = ChampagneGold, contentColor = ObsidianCanvas),
         ) {
-            Text("Open Full Personal OS Dashboard", fontWeight = FontWeight.Bold)
+            Text("Open Full Aurelia OS Dashboard", fontWeight = FontWeight.Bold)
         }
         Spacer(Modifier.height(8.dp))
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {

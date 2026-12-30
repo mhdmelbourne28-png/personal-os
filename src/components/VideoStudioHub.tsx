@@ -1637,7 +1637,7 @@ export function VideoStudioHub({
                       Full-Length Feature Mastering (Up to 30 Minutes — Resumable Pipeline)
                     </h3>
                     <p className="mt-1 max-w-2xl text-xs leading-relaxed text-slate-400">
-                      Long 30-minute 4K features (~150 shots) exceed any single HTTP request timeout, so Personal OS ships a dedicated resumable production orchestrator (<code className="atelier-mono text-slate-200">scripts/cinema_pipeline/produce_film.py</code>) that caches every character sheet, dialogue WAV, Lyria 4 stem, and Omni 1.2 clip on disk, strips all dead pauses, applies broadcast sidechain music ducking (-19 dB verified), masters to YouTube -14 LUFS, and slices vertical 9:16 Shorts automatically.
+                      Long 30-minute 4K features (~150 shots) exceed any single HTTP request timeout, so Aurelia OS ships a dedicated resumable production orchestrator (<code className="atelier-mono text-slate-200">scripts/cinema_pipeline/produce_film.py</code>) that caches every character sheet, dialogue WAV, Lyria 4 stem, and Omni 1.2 clip on disk, strips all dead pauses, applies broadcast sidechain music ducking (-19 dB verified), masters to YouTube -14 LUFS, and slices vertical 9:16 Shorts automatically.
                     </p>
                   </div>
 
@@ -2142,7 +2142,7 @@ export function VideoStudioHub({
                     2026 Studio QC Architecture
                   </p>
                   <h4 className="mt-0.5 text-base font-medium text-slate-100">
-                    Top Video Quality-Evaluation Stack Wired Into Personal OS
+                    Top Video Quality-Evaluation Stack Wired Into Aurelia OS
                   </h4>
                 </div>
                 <div className="grid gap-3 md:grid-cols-2">

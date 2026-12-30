@@ -410,7 +410,7 @@ export function AutomationsHub({
                 Personal Gmail Background Trigger ($0)
               </h3>
               <p className="mt-1 text-xs leading-relaxed text-slate-400">
-                Personal <code className="text-sky-300">@gmail.com</code> accounts don’t require a paid Workspace plan to run background automations. Generate a ready-to-paste Apps Script for each slot that scans urgent mail, creates safe drafts, and notifies Personal OS.
+                Personal <code className="text-sky-300">@gmail.com</code> accounts don’t require a paid Workspace plan to run background automations. Generate a ready-to-paste Apps Script for each slot that scans urgent mail, creates safe drafts, and notifies Aurelia OS.
               </p>
             </div>
 
@@ -811,7 +811,7 @@ export function AutomationsHub({
                 <Webhook className="h-8 w-8 text-slate-600" aria-hidden="true" />
                 <p className="mt-3 text-sm font-semibold text-white">No webhook signals yet</p>
                 <p className="mt-1 max-w-sm text-xs text-slate-400">
-                  Click <strong className="text-slate-200">Fire Test Webhook Event</strong> on the left to watch an external automation signal flow into your Personal OS in real time.
+                  Click <strong className="text-slate-200">Fire Test Webhook Event</strong> on the left to watch an external automation signal flow into your Aurelia OS in real time.
                 </p>
               </div>
             )}

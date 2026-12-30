@@ -1,7 +1,7 @@
 {
-  "name": "personal-os-desktop",
-  "version": "2.0.0",
-  "description": "Personal OS — Standalone Native Desktop PC Command Center (System Tray, Global Hotkey, Auto-Start, Zero Browser Chrome)",
+  "name": "aurelia-os-desktop",
+  "version": "2.1.0",
+  "description": "Aurelia OS — Standalone Native Desktop PC Command Center (System Tray, Global Hotkey, Auto-Start, Zero Browser Chrome)",
   "main": "main.js",
   "scripts": {
     "start": "electron .",
@@ -15,8 +15,8 @@
     "electron-builder": "^26.0.0"
   },
   "build": {
-    "appId": "com.personalos.desktop",
-    "productName": "Personal OS",
+    "appId": "com.aureliaos.desktop",
+    "productName": "Aurelia OS",
     "directories": {
       "output": "dist-desktop"
     },

@@ -512,14 +512,19 @@ test('Multi-language 100% lip-sync, zero-stretch duration auto-fit, and pinned M
   assert.match(pySrc, /def compute_omni_segments/);
 });
 
-test('Smart Daily To-Do carry-over, Android scroll-lock fix, Desktop PC app, and Android v2.0.0 parity', () => {
+test('Aurelia OS brand parity, Smart Daily To-Do carry-over, Android scroll-lock fix, Desktop PC app, and Android v2.1.0', () => {
   const todoSrc = fs.readFileSync(path.join(ROOT, 'src/services/dailyTodos.ts'), 'utf8');
   const cssSrc = fs.readFileSync(path.join(ROOT, 'src/index.css'), 'utf8');
   const swSrc = fs.readFileSync(path.join(ROOT, 'public/sw.js'), 'utf8');
+  const indexHtml = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
   const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'public/manifest.webmanifest'), 'utf8'));
-  const winBat = fs.readFileSync(path.join(ROOT, 'public/downloads/Install-Personal-OS-Windows.bat'), 'utf8');
-  const macCmd = fs.readFileSync(path.join(ROOT, 'public/downloads/Install-Personal-OS-Mac.command'), 'utf8');
+  const winBat = fs.readFileSync(path.join(ROOT, 'public/downloads/Install-Aurelia-OS-Windows.bat'), 'utf8');
+  const macCmd = fs.readFileSync(path.join(ROOT, 'public/downloads/Install-Aurelia-OS-Mac.command'), 'utf8');
   const electronMain = fs.readFileSync(path.join(ROOT, 'desktop-app/main.js'), 'utf8');
+  const androidStrings = fs.readFileSync(
+    path.join(ROOT, 'android-companion/app/src/main/res/values/strings.xml'),
+    'utf8'
+  );
   const androidModels = fs.readFileSync(
     path.join(ROOT, 'android-companion/app/src/main/java/run/cloud/personalos/companion/model/PersonalOsModels.kt'),
     'utf8'
@@ -529,6 +534,12 @@ test('Smart Daily To-Do carry-over, Android scroll-lock fix, Desktop PC app, and
     'utf8'
   );
 
+  // Aurelia OS brand parity across Web, PWA, Desktop & Android
+  assert.equal(manifest.short_name, 'Aurelia OS');
+  assert.match(indexHtml, /<title>Aurelia OS/);
+  assert.match(androidStrings, /<string name="app_name">Aurelia OS<\/string>/);
+  assert.match(electronMain, /Aurelia OS/);
+
   // Daily To-Do service
   assert.match(todoSrc, /export function partitionDailyTodos/);
   assert.match(todoSrc, /MAX_FIRESTORE_NOTES_LEN = 1000/);
@@ -537,19 +548,21 @@ test('Smart Daily To-Do carry-over, Android scroll-lock fix, Desktop PC app, and
   assert.match(cssSrc, /background-attachment:\s*scroll;/);
   assert.match(cssSrc, /dialog:modal\s*\{\s*overscroll-behavior:\s*contain;/);
   assert.match(cssSrc, /dialog::backdrop\s*\{[\s\S]*overscroll-behavior:\s*contain;/);
-  assert.match(swSrc, /personal-os-shell-v2/);
+  assert.match(swSrc, /aurelia-os-shell-v3/);
   assert.equal(manifest.orientation, 'any');
 
   // Desktop PC standalone app & 1-click launchers
   assert.match(winBat, /--app=%APP_URL%/);
+  assert.match(winBat, /Aurelia OS\.lnk/);
   assert.match(macCmd, /--app="\$APP_URL"/);
   assert.match(electronMain, /CommandOrControl\+Shift\+Space/);
   assert.match(electronMain, /new Tray\(/);
 
-  // Android v2.0.0 parity (edge-to-edge scrollable 4-tab + 10 HRCM affirmations)
+  // Android v2.1.0 parity (edge-to-edge scrollable 4-tab + 10 HRCM affirmations)
   assert.match(androidMain, /enableEdgeToEdge\(\)/);
   assert.match(androidMain, /NavigationBar\(/);
   assert.match(androidMain, /TextToSpeech/);
+  assert.match(androidMain, /"Aurelia OS"/);
   assert.match(androidModels, /200,000 AUD/);
   assert.match(androidModels, /75 kgs/);
   assert.match(androidModels, /MAX_AFFIRMATION_CHARS = 360/);

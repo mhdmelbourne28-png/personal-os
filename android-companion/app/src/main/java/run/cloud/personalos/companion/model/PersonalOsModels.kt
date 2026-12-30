@@ -132,7 +132,7 @@ data class WidgetDashboardState(
     val steps: Int = 0,
     val workoutTitle: String = "Surya Namskar & Core Strength (40m)",
     val morningAffirmation: String = MorningRitualPrefs.DEFAULT_AFFIRMATIONS.first(),
-    val nextMeetingSummary: String = "Open Personal OS for 3-Account Auto-Sync",
+    val nextMeetingSummary: String = "Open Aurelia OS for 3-Account Auto-Sync",
     val openRemindersCount: Int = 0,
     val lastUpdatedLabel: String = "Tap Sync",
 )

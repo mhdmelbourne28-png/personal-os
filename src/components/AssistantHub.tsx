@@ -217,7 +217,7 @@ export function AssistantHub({
                   onChange={(e) => onSelectSkillId(e.target.value)}
                   className="mt-0.5 w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs font-semibold text-white focus:border-sky-500 focus:outline-none"
                 >
-                  <option value="">Personal OS Orchestrator (Built-in Default)</option>
+                  <option value="">Aurelia OS Orchestrator (Built-in Default)</option>
                   {activeSkills.map((s) => (
                     <option key={s.id} value={s.id}>
                       {s.title} (/{s.slug})
@@ -260,7 +260,7 @@ export function AssistantHub({
               <div className="flex h-full flex-col items-center justify-center py-8 text-center">
                 <Bot className="h-8 w-8 text-sky-400" aria-hidden="true" />
                 <h3 className="mt-3 text-sm font-semibold text-white">
-                  Your Personal OS Assistant is ready
+                  Your Aurelia OS Assistant is ready
                 </h3>
                 <p className="mt-1 max-w-md text-xs leading-relaxed text-slate-400">
                   Pick a playbook above or ask a question below. I will analyze your 3 synced Google accounts, open reminders, recovery score, and Future Goals—then propose ready-to-run actions you approve with one click.
@@ -278,7 +278,7 @@ export function AssistantHub({
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-400">
                     <span className="font-semibold text-slate-200">
-                      {msg.role === 'user' ? 'You' : 'Personal OS Assistant'}
+                      {msg.role === 'user' ? 'You' : 'Aurelia OS Assistant'}
                     </span>
                     <div className="flex items-center gap-1.5">
                       {msg.skillLabel && (
@@ -387,7 +387,7 @@ export function AssistantHub({
           {/* Prompt Composer */}
           <form onSubmit={handleSubmitPrompt} className="space-y-2">
             <label htmlFor={promptInputId} className="visually-hidden">
-              Ask your Personal OS Assistant
+              Ask your Aurelia OS Assistant
             </label>
             <div className="flex gap-2">
               <input

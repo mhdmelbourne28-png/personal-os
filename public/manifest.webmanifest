@@ -1,8 +1,8 @@
 {
   "id": "/?source=pwa",
-  "name": "Personal OS — Unified Command Center",
-  "short_name": "Personal OS",
-  "description": "3-account Google Workspace command center, AI assistant, morning wake-up ritual, Nothing Smartwatch fitness coach, and long-term goals.",
+  "name": "Aurelia OS — Executive Command & Cinema Atelier",
+  "short_name": "Aurelia OS",
+  "description": "Aurelia OS — 3-account Google Workspace auto-sync, HRCM™ mastery, daily to-do carry-over, AI assistant, Nothing Smartwatch fitness coach, and 3D Cinema Atelier.",
   "start_url": "/?source=pwa",
   "scope": "/",
   "display": "standalone",
@@ -44,13 +44,13 @@
       "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192" }]
     },
     {
-      "name": "Activities & Tasks",
+      "name": "Daily To-Do & Tasks",
       "short_name": "Tasks",
       "url": "/?tab=reminders",
       "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192" }]
     },
     {
-      "name": "3D Cinema Studio",
+      "name": "3D Cinema Atelier",
       "short_name": "Cinema",
       "url": "/?tab=studio",
       "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192" }]

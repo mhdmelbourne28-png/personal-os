@@ -278,7 +278,7 @@ export function buildLocalStoryboard(
     theme,
     engineMode: 'director_engine',
     youtubeTitle: `${shortHeadline || topic.slice(0, 50)} | Official ${durationSeconds}s Teaser ${aspectRatio === '9:16' ? '#Shorts' : '(HD)'}`,
-    youtubeDescription: `${topic}\n\nProduced with Personal OS Video Studio.\n\n${cleanTag} #YouTubeTeaser #Cinematic`,
+    youtubeDescription: `${topic}\n\nProduced with Aurelia OS Cinema Atelier.\n\n${cleanTag} #YouTubeTeaser #Cinematic`,
     youtubeTags: [cleanTag, '#Cinematic', '#Teaser', aspectRatio === '9:16' ? '#Shorts' : '#4K'],
     audioMood: 'Deep cinematic ambient drone + harmonic swells + clean fade',
     scenes,

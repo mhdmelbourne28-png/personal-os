@@ -69,25 +69,27 @@ jobs:
         working-directory: android-companion
         run: gradle testDebugUnitTest assembleDebug --no-daemon
 
-      - name: Prepare named APK binary
-        run: cp android-companion/app/build/outputs/apk/debug/app-debug.apk PersonalOS-Android.apk
+      - name: Prepare named APK binaries
+        run: |
+          cp android-companion/app/build/outputs/apk/debug/app-debug.apk AureliaOS-Android.apk
+          cp android-companion/app/build/outputs/apk/debug/app-debug.apk PersonalOS-Android.apk
 
-      - name: Upload Personal OS Companion APK artifact
+      - name: Upload Aurelia OS Companion APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: personal-os-companion-debug-apk
-          path: PersonalOS-Android.apk
+          name: aurelia-os-android-apk
+          path: AureliaOS-Android.apk
           retention-days: 30
 
-      - name: Publish Direct Download Release v2.0.0 on main push
+      - name: Publish Direct Download Release v2.1.0 on main push
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release view v2.0.0 >/dev/null 2>&1; then
-            gh release upload v2.0.0 PersonalOS-Android.apk --clobber
+          if gh release view v2.1.0 >/dev/null 2>&1; then
+            gh release upload v2.1.0 AureliaOS-Android.apk PersonalOS-Android.apk --clobber
           else
-            gh release create v2.0.0 PersonalOS-Android.apk \
-              --title "Personal OS v2.0.0 — Scrollable 4-Tab Obsidian Android App" \
-              --notes "Native Android APK v2.0.0 with scrollable 4-tab Obsidian Atelier UI, all 10 verbatim HRCM™ affirmations with spoken voice playback, Smart Daily To-Do next-day carry-over, Nothing Smartwatch Health Connect wake-up sync, and Home-Screen Glance Widget."
+            gh release create v2.1.0 AureliaOS-Android.apk PersonalOS-Android.apk \
+              --title "Aurelia OS v2.1.0 — Scrollable 4-Tab Obsidian Android App" \
+              --notes "Native Aurelia OS Android APK v2.1.0 with Obsidian & Champagne Gold 'A' crest icon, scrollable 4-tab UI, all 10 verbatim HRCM™ affirmations with spoken voice playback, Smart Daily To-Do next-day carry-over, Nothing Smartwatch Health Connect wake-up sync, and Home-Screen Glance Widget."
           fi

@@ -11,7 +11,7 @@ import {
 } from 'lucide-react';
 
 export const ANDROID_APK_DOWNLOAD_URL =
-  'https://github.com/mhdmelbourne28-png/personal-os/releases/latest/download/PersonalOS-Android.apk';
+  'https://github.com/mhdmelbourne28-png/personal-os/releases/latest/download/AureliaOS-Android.apk';
 
 interface InstallAppModalProps {
   open: boolean;
@@ -74,13 +74,13 @@ export function InstallAppModal({
         <div className="flex items-start justify-between gap-4 border-b border-white/[0.08] pb-4">
           <div>
             <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-[#d8a84e]">
-              Multi-Device Command Center
+              Aurelia OS • Multi-Device Suite
             </p>
             <h2 id="install-app-dialog-title" className="mt-1 text-xl font-semibold text-slate-100">
-              Install on Android Phone &amp; Desktop PC
+              Install Aurelia OS on Android Phone &amp; Desktop PC
             </h2>
             <p className="mt-1 text-xs text-slate-400">
-              Run your Personal OS like a native app on Android (scrollable multi-tab APK + Widget) and as a dedicated Desktop PC window without opening browser tabs.
+              Run Aurelia OS like a native app on Android (scrollable 4-tab APK + Widget) and as a dedicated Desktop PC window without opening browser tabs.
             </p>
           </div>
           <button
@@ -125,13 +125,13 @@ export function InstallAppModal({
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div>
                   <span className="inline-flex items-center gap-1 rounded-full bg-[#d8a84e]/15 px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-[#f4dfb4]">
-                    v2.0.0 • Native Android APK
+                    v2.1.0 • Native Android APK
                   </span>
                   <h3 className="mt-1.5 text-base font-semibold text-slate-100">
-                    Direct Android APK Download (Full Scrollable 4-Tab App)
+                    Direct Aurelia OS Android APK (Full Scrollable 4-Tab App)
                   </h3>
                   <p className="mt-1 text-xs leading-relaxed text-slate-400">
-                    Includes native Android Health Connect wake-up sync for your Nothing Smartwatch, all 10 verbatim HRCM™ affirmations with spoken voice playback, Quick Daily To-Do list, Home-Screen Widget, and full scrollable navigation.
+                    Includes native Android Health Connect wake-up sync for your Nothing Smartwatch, all 10 verbatim HRCM™ affirmations with spoken voice playback, Smart Daily To-Do carry-over, Home-Screen Widget, and smooth full-page scrolling.
                   </p>
                 </div>
               </div>
@@ -144,7 +144,7 @@ export function InstallAppModal({
                   className="inline-flex items-center gap-2 rounded-xl bg-[#d8a84e] px-4 py-2.5 text-xs font-semibold text-[#0a0a0c] transition hover:bg-[#e5bc6c]"
                 >
                   <Download className="h-4 w-4" aria-hidden="true" />
-                  <span>Download PersonalOS-Android.apk</span>
+                  <span>Download AureliaOS-Android.apk</span>
                 </a>
                 <a
                   href="https://github.com/mhdmelbourne28-png/personal-os/releases/latest"
@@ -158,19 +158,19 @@ export function InstallAppModal({
               </div>
 
               <ol className="list-decimal space-y-1 pl-5 text-[11px] text-slate-400">
-                <li>Tap <strong className="text-slate-200">Download PersonalOS-Android.apk</strong> on your Android phone.</li>
+                <li>Tap <strong className="text-slate-200">Download AureliaOS-Android.apk</strong> on your Android phone.</li>
                 <li>Open the downloaded file and allow <strong className="text-slate-200">Install unknown apps</strong> for Chrome if prompted.</li>
-                <li>Long-press your Home Screen → <strong className="text-slate-200">Widgets → Personal OS</strong> to pin the Morning Ritual widget.</li>
+                <li>Long-press your Home Screen → <strong className="text-slate-200">Widgets → Aurelia OS</strong> to pin the Morning Ritual widget.</li>
               </ol>
             </div>
 
             {/* Web App PWA Card */}
             <div className="atelier-well space-y-3 rounded-2xl p-4 sm:p-5">
               <h3 className="text-sm font-semibold text-slate-100">
-                Option 2: Full Web OS App on Android (Zero-Storage PWA — Smooth Scroll Fixed)
+                Option 2: Full Aurelia OS Web App on Android (PWA — Smooth Scroll)
               </h3>
               <p className="text-xs leading-relaxed text-slate-400">
-                Runs the entire 9-tab OS (3-Account Auto-Sync, Cinema Atelier, Fitness Coach, Smart To-Do) full-screen with smooth native vertical touch scrolling and auto-updates every time we ship improvements.
+                Runs the entire 9-tab Aurelia OS (3-Account Auto-Sync, Cinema Atelier, Fitness Coach, Smart To-Do) full-screen with smooth native vertical touch scrolling and instant cloud updates.
               </p>
 
               {isStandalonePwa ? (
@@ -185,11 +185,11 @@ export function InstallAppModal({
                   className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-emerald-500/40 bg-emerald-500/15 px-4 py-2 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/25"
                 >
                   <Smartphone className="h-4 w-4" aria-hidden="true" />
-                  <span>Install Full Web OS Now (1-Tap)</span>
+                  <span>Install Aurelia OS Now (1-Tap)</span>
                 </button>
               ) : (
                 <p className="text-xs text-slate-300">
-                  In Android Chrome, tap the <strong className="text-[#d8a84e]">⋮ menu</strong> in the top-right → tap <strong className="text-[#d8a84e]">Add to Home screen / Install app</strong>. (If you installed an older version, remove its icon and reinstall once to pick up the scroll fix.)
+                  In Android Chrome, tap the <strong className="text-[#d8a84e]">⋮ menu</strong> in the top-right → tap <strong className="text-[#d8a84e]">Add to Home screen / Install app</strong>. (If you installed an older icon, remove it once and reinstall to pick up the new Aurelia OS icon and scroll fix.)
                 </p>
               )}
             </div>
@@ -205,24 +205,24 @@ export function InstallAppModal({
                 Fastest • 10 Seconds Setup
               </span>
               <h3 className="text-base font-semibold text-slate-100">
-                1-Click Desktop PC App Icon (No Browser Tabs, Address Bar, or Distractions)
+                1-Click Aurelia OS Desktop PC Icon (No Browser Tabs or Address Bar)
               </h3>
               <p className="text-xs leading-relaxed text-slate-400">
-                Creates a dedicated Desktop &amp; Start Menu app shortcut on your PC that launches Personal OS in its own standalone native window—completely separate from your browser tabs.
+                Creates a dedicated Desktop &amp; Start Menu app shortcut on your PC that launches Aurelia OS in its own standalone native window—completely separate from your browser tabs.
               </p>
 
               <div className="flex flex-wrap gap-2.5">
                 <a
-                  href="/downloads/Install-Personal-OS-Windows.bat"
-                  download="Install-Personal-OS-Windows.bat"
+                  href="/downloads/Install-Aurelia-OS-Windows.bat"
+                  download="Install-Aurelia-OS-Windows.bat"
                   className="inline-flex items-center gap-2 rounded-xl bg-[#d8a84e] px-4 py-2.5 text-xs font-semibold text-[#0a0a0c] transition hover:bg-[#e5bc6c]"
                 >
                   <Monitor className="h-4 w-4" aria-hidden="true" />
                   <span>Windows 1-Click Desktop Installer (.bat)</span>
                 </a>
                 <a
-                  href="/downloads/Install-Personal-OS-Mac.command"
-                  download="Install-Personal-OS-Mac.command"
+                  href="/downloads/Install-Aurelia-OS-Mac.command"
+                  download="Install-Aurelia-OS-Mac.command"
                   className="inline-flex items-center gap-2 rounded-xl border border-white/[0.12] bg-white/[0.04] px-3.5 py-2.5 text-xs font-medium text-slate-200 hover:bg-white/[0.09]"
                 >
                   <Laptop className="h-4 w-4 text-[#d8a84e]" aria-hidden="true" />
@@ -231,7 +231,7 @@ export function InstallAppModal({
               </div>
 
               <p className="text-[11px] text-slate-400">
-                Or directly in Chrome/Edge on PC: click the <strong className="text-slate-200">Install icon</strong> in the right side of the address bar → pin to your Windows Taskbar or Mac Dock!
+                Or directly in Chrome/Edge on PC: click the <strong className="text-slate-200">Install icon</strong> in the right side of the address bar → pin Aurelia OS to your Windows Taskbar or Mac Dock!
               </p>
             </div>
 
@@ -240,7 +240,7 @@ export function InstallAppModal({
               <div className="flex items-center gap-2">
                 <Terminal className="h-4 w-4 text-[#d8a84e]" aria-hidden="true" />
                 <h3 className="text-sm font-semibold text-slate-100">
-                  Option 2: Standalone Electron Desktop App (System Tray + Ctrl+Shift+Space Hotkey)
+                  Option 2: Standalone Aurelia OS Electron App (System Tray + Ctrl+Shift+Space Hotkey)
                 </h3>
               </div>
               <p className="text-xs leading-relaxed text-slate-400">

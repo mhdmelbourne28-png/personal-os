@@ -1099,7 +1099,7 @@ export function SkillStudio({
         <div className="space-y-5">
           <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5">
             <h3 className="text-base font-semibold text-white">
-              Bring an Existing Skill Into Your Personal OS
+              Bring an Existing Skill Into Your Aurelia OS
             </h3>
             <p className="mt-1 text-xs text-slate-400">
               Works with portable <code className="text-sky-300">SKILL.md</code> files, Claude Code / Codex skills, GitHub repos, or even plain prompt instructions (we auto-wrap missing YAML frontmatter).

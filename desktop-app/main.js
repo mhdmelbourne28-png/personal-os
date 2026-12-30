@@ -1,7 +1,7 @@
 const { app, BrowserWindow, Menu, Tray, globalShortcut, nativeImage, shell } = require('electron');
 const path = require('path');
 
-const APP_URL = process.env.PERSONAL_OS_URL || 'https://my-personal-os.cloud.run';
+const APP_URL = process.env.AURELIA_OS_URL || process.env.PERSONAL_OS_URL || 'https://my-personal-os.cloud.run';
 const SUMMON_HOTKEY = 'CommandOrControl+Shift+Space';
 
 let mainWindow = null;
@@ -9,11 +9,11 @@ let tray = null;
 let isQuitting = false;
 
 function createObsidianIcon() {
-  // 16x16 Obsidian Gold SVG encoded as data URL for crisp cross-platform tray icon
+  // Aurelia OS Obsidian Gold 'A' crest SVG encoded as data URL for crisp cross-platform tray/window icon
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
     <rect width="64" height="64" rx="16" fill="#0A0A0C"/>
-    <rect x="6" y="6" width="52" height="52" rx="12" fill="none" stroke="#D8A84E" stroke-width="3"/>
-    <circle cx="32" cy="32" r="10" fill="#D8A84E"/>
+    <circle cx="32" cy="32" r="22" fill="none" stroke="#D8A84E" stroke-width="3"/>
+    <path d="M32 18 L43 44 L38 44 L35.5 38 L28.5 38 L26 44 L21 44 Z M32 26 L30 33 L34 33 Z" fill="#F4DFB4" fill-rule="evenodd"/>
   </svg>`;
   return nativeImage.createFromDataURL(
     `data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}`
@@ -40,7 +40,7 @@ function createMainWindow() {
     height: 880,
     minWidth: 960,
     minHeight: 640,
-    title: 'Personal OS — Command Center',
+    title: 'Aurelia OS — Executive Command & Cinema Atelier',
     backgroundColor: '#0A0A0C',
     autoHideMenuBar: true,
     icon: createObsidianIcon(),
@@ -49,7 +49,7 @@ function createMainWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
-      partition: 'persist:personal-os',
+      partition: 'persist:aurelia-os',
     },
   });
 
@@ -70,7 +70,7 @@ function createMainWindow() {
             contextIsolation: true,
             nodeIntegration: false,
             sandbox: true,
-            partition: 'persist:personal-os',
+            partition: 'persist:aurelia-os',
           },
         },
       };
@@ -99,12 +99,12 @@ function toggleWindow() {
 
 function createTray() {
   tray = new Tray(createObsidianIcon().resize({ width: 16, height: 16 }));
-  tray.setToolTip('Personal OS — Always-On Command Center (Ctrl+Shift+Space)');
+  tray.setToolTip('Aurelia OS — Always-On Command Center (Ctrl+Shift+Space)');
 
   const loginSettings = app.getLoginItemSettings();
   const contextMenu = Menu.buildFromTemplate([
     {
-      label: 'Open Personal OS',
+      label: 'Open Aurelia OS',
       click: () => {
         if (mainWindow) {
           mainWindow.show();
@@ -147,7 +147,7 @@ function createTray() {
     },
     { type: 'separator' },
     {
-      label: 'Quit Personal OS',
+      label: 'Quit Aurelia OS',
       click: () => {
         isQuitting = true;
         app.quit();

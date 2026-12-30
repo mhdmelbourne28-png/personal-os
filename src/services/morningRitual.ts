@@ -253,7 +253,7 @@ export function serializeMorningRitualToSkillPayload(config: MorningRitualConfig
     '## Wake-Up Execution Protocol',
     '1. Apply Rule 4: stand up in a powerful, open posture, take a couple of energizing breaths, feel genuine gratitude first, and speak all 10 aloud with high vocal energy.',
     '2. Complete your readiness-matched Surya Namskar & Core Strength workout before checking reactive email.',
-    '3. Open Personal OS Command Center to protect your top Future Goal block.',
+    '3. Open Aurelia OS Command Center to protect your top Future Goal block.',
   ].join('\n');
 
   return {

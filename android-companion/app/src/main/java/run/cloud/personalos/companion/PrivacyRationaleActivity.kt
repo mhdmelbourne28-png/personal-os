@@ -33,16 +33,16 @@ class PrivacyRationaleActivity : ComponentActivity() {
                     verticalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
                     Text(
-                        text = "Personal OS Health Connect Privacy",
+                        text = "Aurelia OS Health Connect Privacy",
                         style = MaterialTheme.typography.headlineSmall,
                         color = Color.White,
                     )
                     Text(
-                        text = "Personal OS reads Sleep Sessions (endTime = wake-up time), Resting Heart Rate, and aggregated Steps from Android Health Connect exclusively to trigger your morning exercise & affirmations reminder, compute your daily readiness score, and update your private Home-Screen Widget.",
+                        text = "Aurelia OS reads Sleep Sessions (endTime = wake-up time), Resting Heart Rate, and aggregated Steps from Android Health Connect exclusively to trigger your morning exercise & affirmations reminder, compute your daily readiness score, and update your private Home-Screen Widget.",
                         color = Color(0xFFCBD5E1),
                     )
                     Text(
-                        text = "Your biometric readings stay on your device or inside your owner-only Personal OS database. OAuth tokens and health data are never shared with third parties.",
+                        text = "Your biometric readings stay on your device or inside your owner-only Aurelia OS database. OAuth tokens and health data are never shared with third parties.",
                         color = Color(0xFF94A3B8),
                     )
                     Button(onClick = { finish() }) {

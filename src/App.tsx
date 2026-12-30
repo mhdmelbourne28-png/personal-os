@@ -349,7 +349,7 @@ export default function App() {
   // Update document title on tab switches (WCAG 2.4.2)
   useEffect(() => {
     const nav = NAV_ITEMS.find((n) => n.id === activeTab);
-    document.title = nav ? `${nav.label} | Personal OS` : 'Personal OS';
+    document.title = nav ? `${nav.label} | Aurelia OS` : 'Aurelia OS';
   }, [activeTab]);
 
   // Normalize 127.0.0.1 to localhost before signInWithPopup
@@ -2233,17 +2233,17 @@ export default function App() {
       <aside className="flex w-full shrink-0 flex-col border-b border-white/[0.08] bg-[#0d0d10]/95 backdrop-blur-md md:w-64 md:border-r md:border-b-0">
         <div className="flex items-center justify-between gap-2 px-5 py-4 md:py-6">
           <div className="flex items-center gap-3">
-            <div className="flex h-9 w-9 items-center justify-center rounded-lg border border-white/[0.12] bg-[#16161b]">
+            <div className="flex h-9 w-9 items-center justify-center rounded-lg border border-[#d8a84e]/35 bg-[#16161b]">
               <span
                 className="text-lg font-medium text-[#d8a84e]"
                 style={{ fontFamily: 'var(--font-display)' }}
                 aria-hidden="true"
               >
-                P
+                A
               </span>
             </div>
             <div>
-              <p className="text-sm font-semibold tracking-tight text-slate-100">Personal OS</p>
+              <p className="text-sm font-semibold tracking-tight text-slate-100">Aurelia OS</p>
               <p className="text-[11px] text-slate-400">Executive &amp; Cinema Atelier</p>
             </div>
           </div>
@@ -2791,7 +2791,7 @@ export default function App() {
                   </p>
                   <h2 className="atelier-display-title mt-1">3-Account Hub</h2>
                   <p className="mt-1 text-sm text-slate-400">
-                    Connect all three Google accounts once per session—Personal OS automatically re-syncs Gmail, Calendar, Meet, Drive, and Tasks every {autoSyncMinutes || 12} minutes.
+                    Connect all three Google accounts once per session—Aurelia OS automatically re-syncs Gmail, Calendar, Meet, Drive, and Tasks every {autoSyncMinutes || 12} minutes.
                   </p>
                 </div>
 
