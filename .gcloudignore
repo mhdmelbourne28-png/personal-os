@@ -28,6 +28,7 @@ firebase-applet-config.example.json
 *.tsbuildinfo
 personal-os-plugin/mcp-server/node_modules/
 android-companion/
+desktop-app/
 public/
 scripts/
 

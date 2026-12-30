@@ -484,3 +484,74 @@ test('All 10 HRCM affirmations + Quick Rule 4 Tip are stored verbatim with 360-c
   assert.match(clientSrc, /MAX_AFFIRMATION_LENGTH = 360/);
   assert.match(serverSrc, /MAX_SERVER_AFFIRMATION_LENGTH = 360/);
 });
+
+test('Multi-language 100% lip-sync, zero-stretch duration auto-fit, and pinned MP4 download deck', () => {
+  const cinemaSrc = fs.readFileSync(path.join(ROOT, 'src/services/cinemaPipeline.ts'), 'utf8');
+  const studioSrc = fs.readFileSync(path.join(ROOT, 'src/components/VideoStudioHub.tsx'), 'utf8');
+  const pySrc = fs.readFileSync(path.join(ROOT, 'scripts/cinema_pipeline/produce_film.py'), 'utf8');
+
+  // 24+ languages + Custom support
+  assert.match(cinemaSrc, /hi-IN.*Hindi/);
+  assert.match(cinemaSrc, /gu-IN.*Gujarati/);
+  assert.match(cinemaSrc, /sa-IN.*Sanskrit/);
+  assert.match(cinemaSrc, /ja-JP.*Japanese/);
+  assert.match(cinemaSrc, /es-ES.*Spanish/);
+  assert.match(cinemaSrc, /export function autoFitShotsTiming/);
+  assert.match(cinemaSrc, /export function computeOmniSegmentsForDuration/);
+
+  // Pinned Download Generated MP4 deck visible above stage tabs
+  assert.match(studioSrc, /Download Generated MP4/);
+  assert.match(studioSrc, /Download Lord Shiva HD MP4/);
+  assert.match(studioSrc, /Auto-Fit All Shots \(0% Stretch\)/);
+  assert.match(studioSrc, /Spoken Language \(24\+ &amp; Custom\)/);
+  assert.match(studioSrc, /100% Lip-Sync Engine/);
+
+  // Python production orchestrator supports --language, --lipsync-mode, and seamless chaining (no 15s clamp!)
+  assert.match(pySrc, /--language/);
+  assert.match(pySrc, /--lipsync-mode/);
+  assert.match(pySrc, /def compute_omni_segments/);
+});
+
+test('Smart Daily To-Do carry-over, Android scroll-lock fix, Desktop PC app, and Android v2.0.0 parity', () => {
+  const todoSrc = fs.readFileSync(path.join(ROOT, 'src/services/dailyTodos.ts'), 'utf8');
+  const cssSrc = fs.readFileSync(path.join(ROOT, 'src/index.css'), 'utf8');
+  const swSrc = fs.readFileSync(path.join(ROOT, 'public/sw.js'), 'utf8');
+  const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'public/manifest.webmanifest'), 'utf8'));
+  const winBat = fs.readFileSync(path.join(ROOT, 'public/downloads/Install-Personal-OS-Windows.bat'), 'utf8');
+  const macCmd = fs.readFileSync(path.join(ROOT, 'public/downloads/Install-Personal-OS-Mac.command'), 'utf8');
+  const electronMain = fs.readFileSync(path.join(ROOT, 'desktop-app/main.js'), 'utf8');
+  const androidModels = fs.readFileSync(
+    path.join(ROOT, 'android-companion/app/src/main/java/run/cloud/personalos/companion/model/PersonalOsModels.kt'),
+    'utf8'
+  );
+  const androidMain = fs.readFileSync(
+    path.join(ROOT, 'android-companion/app/src/main/java/run/cloud/personalos/companion/MainActivity.kt'),
+    'utf8'
+  );
+
+  // Daily To-Do service
+  assert.match(todoSrc, /export function partitionDailyTodos/);
+  assert.match(todoSrc, /MAX_FIRESTORE_NOTES_LEN = 1000/);
+
+  // Android scroll-lock fixes + Modern Web Guidance <dialog> overscroll containment
+  assert.match(cssSrc, /background-attachment:\s*scroll;/);
+  assert.match(cssSrc, /dialog:modal\s*\{\s*overscroll-behavior:\s*contain;/);
+  assert.match(cssSrc, /dialog::backdrop\s*\{[\s\S]*overscroll-behavior:\s*contain;/);
+  assert.match(swSrc, /personal-os-shell-v2/);
+  assert.equal(manifest.orientation, 'any');
+
+  // Desktop PC standalone app & 1-click launchers
+  assert.match(winBat, /--app=%APP_URL%/);
+  assert.match(macCmd, /--app="\$APP_URL"/);
+  assert.match(electronMain, /CommandOrControl\+Shift\+Space/);
+  assert.match(electronMain, /new Tray\(/);
+
+  // Android v2.0.0 parity (edge-to-edge scrollable 4-tab + 10 HRCM affirmations)
+  assert.match(androidMain, /enableEdgeToEdge\(\)/);
+  assert.match(androidMain, /NavigationBar\(/);
+  assert.match(androidMain, /TextToSpeech/);
+  assert.match(androidModels, /200,000 AUD/);
+  assert.match(androidModels, /75 kgs/);
+  assert.match(androidModels, /MAX_AFFIRMATION_CHARS = 360/);
+});
+

@@ -2,6 +2,8 @@ package run.cloud.personalos.companion.data
 
 import android.content.Context
 import org.json.JSONArray
+import org.json.JSONObject
+import run.cloud.personalos.companion.model.DailyTodoEntry
 import run.cloud.personalos.companion.model.MorningRitualPrefs
 import run.cloud.personalos.companion.model.ReadinessBand
 import run.cloud.personalos.companion.model.WidgetDashboardState
@@ -14,9 +16,15 @@ class RitualStore(context: Context) {
         val list = if (rawAffirmations != null) {
             runCatching {
                 val arr = JSONArray(rawAffirmations)
-                (0 until arr.length())
+                val parsed = (0 until arr.length())
                     .mapNotNull { arr.optString(it)?.trim()?.takeIf(String::isNotEmpty) }
                     .take(10)
+                // Auto-upgrade unmodified legacy 5-line default list to the 10-line HRCM playbook
+                if (parsed.size == 5 && parsed.firstOrNull() == MorningRitualPrefs.LEGACY_DEFAULT_FIRST_LINE) {
+                    MorningRitualPrefs.DEFAULT_AFFIRMATIONS
+                } else {
+                    parsed
+                }
             }.getOrDefault(MorningRitualPrefs.DEFAULT_AFFIRMATIONS)
         } else {
             MorningRitualPrefs.DEFAULT_AFFIRMATIONS
@@ -35,7 +43,9 @@ class RitualStore(context: Context) {
 
     fun saveRitualPrefs(ritual: MorningRitualPrefs) {
         val arr = JSONArray()
-        ritual.affirmations.take(10).forEach { arr.put(it.trim().take(180)) }
+        ritual.affirmations
+            .take(10)
+            .forEach { arr.put(it.trim().take(MorningRitualPrefs.MAX_AFFIRMATION_CHARS)) }
         prefs.edit()
             .putInt(KEY_WIN_START_H, ritual.windowStartHour)
             .putInt(KEY_WIN_START_M, ritual.windowStartMinute)
@@ -45,6 +55,43 @@ class RitualStore(context: Context) {
             .putString(KEY_LAST_TRIGGER_DATE, ritual.lastTriggeredDate)
             .putString(KEY_BASE_URL, ritual.backendBaseUrl)
             .apply()
+    }
+
+    fun loadDailyTodos(): List<DailyTodoEntry> {
+        val raw = prefs.getString(KEY_DAILY_TODOS, null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).mapNotNull { i ->
+                val obj = arr.optJSONObject(i) ?: return@mapNotNull null
+                val id = obj.optString("id").trim()
+                val title = obj.optString("title").trim()
+                val todoDate = obj.optString("todoDate").trim()
+                if (id.isEmpty() || title.isEmpty() || todoDate.isEmpty()) return@mapNotNull null
+                DailyTodoEntry(
+                    id = id,
+                    title = title,
+                    todoDate = todoDate,
+                    completed = obj.optBoolean("completed", false),
+                    carriedFromDate = obj.optString("carriedFromDate").takeIf { it.isNotBlank() },
+                )
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    fun saveDailyTodos(todos: List<DailyTodoEntry>) {
+        val arr = JSONArray()
+        todos.take(100).forEach { item ->
+            val obj = JSONObject()
+                .put("id", item.id)
+                .put("title", item.title.trim().take(200))
+                .put("todoDate", item.todoDate)
+                .put("completed", item.completed)
+            if (!item.carriedFromDate.isNullOrBlank()) {
+                obj.put("carriedFromDate", item.carriedFromDate)
+            }
+            arr.put(obj)
+        }
+        prefs.edit().putString(KEY_DAILY_TODOS, arr.toString()).apply()
     }
 
     fun markTriggeredForDate(dateIso: String) {
@@ -62,12 +109,12 @@ class RitualStore(context: Context) {
             sleepHours = prefs.getFloat(KEY_W_SLEEP, 7.4f).toDouble(),
             restingHeartRate = prefs.getInt(KEY_W_RHR, 58),
             steps = prefs.getInt(KEY_W_STEPS, 0),
-            workoutTitle = prefs.getString(KEY_W_WORKOUT, "Progressive Strength + Intervals (50m)")
-                ?: "Progressive Strength + Intervals (50m)",
+            workoutTitle = prefs.getString(KEY_W_WORKOUT, "Surya Namskar & Core Strength (40m)")
+                ?: "Surya Namskar & Core Strength (40m)",
             morningAffirmation = prefs.getString(KEY_W_AFFIRMATION, affirmations.first())
                 ?: affirmations.first(),
-            nextMeetingSummary = prefs.getString(KEY_W_NEXT_MEET, "Tap Open OS for 3-Account Hub")
-                ?: "Tap Open OS for 3-Account Hub",
+            nextMeetingSummary = prefs.getString(KEY_W_NEXT_MEET, "Tap Open OS for 3-Account Auto-Sync")
+                ?: "Tap Open OS for 3-Account Auto-Sync",
             openRemindersCount = prefs.getInt(KEY_W_REMINDERS, 0),
             lastUpdatedLabel = prefs.getString(KEY_W_UPDATED, "Tap Sync") ?: "Tap Sync",
         )
@@ -97,6 +144,7 @@ class RitualStore(context: Context) {
         private const val KEY_WIN_END_H = "win_end_h"
         private const val KEY_WIN_END_M = "win_end_m"
         private const val KEY_AFFIRMATIONS = "affirmations_json"
+        private const val KEY_DAILY_TODOS = "daily_todos_json"
         private const val KEY_LAST_TRIGGER_DATE = "last_trigger_date"
         private const val KEY_BASE_URL = "base_url"
 

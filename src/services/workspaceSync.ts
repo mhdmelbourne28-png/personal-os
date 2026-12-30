@@ -109,13 +109,14 @@ function safeExternalId(raw?: string, fallback = 'item'): string {
 export async function syncWorkspaceSlot(
   slot: AccountSlot,
   label: string,
-  options: { forceAccountPicker?: boolean; interactive?: boolean } = {}
+  options: { forceAccountPicker?: boolean; interactive?: boolean; loginHint?: string } = {}
 ): Promise<SyncedSlotResult> {
   const interactive = options.interactive ?? true;
   const token = await getSlotAccessToken(slot, {
     interactive,
     forceAccountPicker: options.forceAccountPicker,
     prompt: options.forceAccountPicker ? 'select_account' : undefined,
+    loginHint: options.loginHint,
   });
 
   // Identify which Google account authorized this slot

@@ -1,0 +1,33 @@
+{
+  "name": "personal-os-desktop",
+  "version": "2.0.0",
+  "description": "Personal OS — Standalone Native Desktop PC Command Center (System Tray, Global Hotkey, Auto-Start, Zero Browser Chrome)",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "dist:win": "electron-builder --win nsis",
+    "dist:mac": "electron-builder --mac dmg",
+    "dist:linux": "electron-builder --linux AppImage"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "electron": "^35.0.0",
+    "electron-builder": "^26.0.0"
+  },
+  "build": {
+    "appId": "com.personalos.desktop",
+    "productName": "Personal OS",
+    "directories": {
+      "output": "dist-desktop"
+    },
+    "win": {
+      "target": ["nsis", "portable"]
+    },
+    "mac": {
+      "target": ["dmg"]
+    },
+    "linux": {
+      "target": ["AppImage"]
+    }
+  }
+}

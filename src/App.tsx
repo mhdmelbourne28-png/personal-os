@@ -38,7 +38,6 @@ import {
   Plus,
   RefreshCw,
   ShieldCheck,
-  Smartphone,
   Sparkles,
   Target,
   Trash2,
@@ -48,6 +47,7 @@ import {
 import { auth, db, handleFirestoreError, OperationType } from './firebase';
 import {
   clearAllAccessTokens,
+  getSlotTokenRemainingSeconds,
   hasValidSlotToken,
   initGoogleAuth,
   isClientIdConfigured,
@@ -76,6 +76,13 @@ import {
   parseTaskNotes,
   type NewTaskInput,
 } from './services/taskHorizons';
+import {
+  encodeDailyTodoNotes,
+  getLocalDateISO,
+  getOffsetLocalDateISO,
+  parseDailyTodo,
+  partitionDailyTodos,
+} from './services/dailyTodos';
 import type {
   VideoAspectRatio,
   VideoDurationSeconds,
@@ -86,6 +93,7 @@ import type {
   FeatureFilmBlueprint,
   FilmResolution,
   FilmTargetMinutes,
+  LipSyncMode,
   QualityLoopResult,
   VideoQualityReport,
 } from './services/cinemaPipeline';
@@ -95,6 +103,12 @@ import { AssistantHub } from './components/AssistantHub';
 import { AutomationsHub } from './components/AutomationsHub';
 import { ActivitiesTasksHub } from './components/ActivitiesTasksHub';
 import { VideoStudioHub } from './components/VideoStudioHub';
+import { DailyTodoListCard } from './components/DailyTodoListCard';
+import {
+  MotivationHero,
+  type AutoSyncIntervalMinutes,
+} from './components/MotivationHero';
+import { InstallAppModal } from './components/InstallAppModal';
 import {
   MorningRitualCard,
   type PhoneSyncResult,
@@ -285,14 +299,31 @@ export default function App() {
   const [skillWorkWindow, setSkillWorkWindow] = useState('09:00–17:30');
   const [skillCoachTone, setSkillCoachTone] = useState('Direct, encouraging, data-driven');
 
-  // Phase 4A: AI Assistant, Auto-Sync Pulse & Meeting Alerts
+  // Phase 4A: AI Assistant, Auto-Sync Pulse (default 12 min — 10-15 min cadence) & Meeting Alerts
   const [assistantMessages, setAssistantMessages] = useState<AssistantMessage[]>([]);
   const [runningAssistant, setRunningAssistant] = useState(false);
   const [selectedSkillId, setSelectedSkillId] = useState('');
   const [executedActionIds, setExecutedActionIds] = useState<Record<string, boolean>>({});
-  const [autoSyncMinutes, setAutoSyncMinutes] = useState<0 | 5 | 15>(0);
+  const [autoSyncMinutes, setAutoSyncMinutesState] = useState<AutoSyncIntervalMinutes>(() => {
+    if (typeof window === 'undefined') return 12;
+    const raw = window.localStorage.getItem('personal_os_autosync_min');
+    if (raw === null) return 12;
+    const saved = Number(raw);
+    if (saved === 0 || saved === 10 || saved === 12 || saved === 15) return saved;
+    return 12;
+  });
+  const setAutoSyncMinutes = useCallback((mins: AutoSyncIntervalMinutes) => {
+    setAutoSyncMinutesState(mins);
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem('personal_os_autosync_min', String(mins));
+    }
+  }, []);
   const [autoSyncing, setAutoSyncing] = useState(false);
   const [lastAutoSyncAt, setLastAutoSyncAt] = useState<string | null>(null);
+  const [nextAutoSyncAt, setNextAutoSyncAt] = useState<number | null>(null);
+  const lastAutoSyncMsRef = useRef<number>(0);
+  const [installModalOpen, setInstallModalOpen] = useState(false);
+  const [affirmationProgress, setAffirmationProgress] = useState({ done: 0, total: 10 });
   const [notificationsEnabled, setNotificationsEnabled] = useState(false);
   const [notificationPermission, setNotificationPermission] = useState<
     NotificationPermission | 'unsupported'
@@ -639,9 +670,13 @@ export default function App() {
     if (!activeUser) return;
 
     const label = (slotLabels[slot].trim() || DEFAULT_SLOT_LABELS[slot]).slice(0, 60);
+    const savedAcc = accounts.find((a) => a.slot === slot);
     setSyncingSlot(slot);
     try {
-      const synced = await syncWorkspaceSlot(slot, label, { forceAccountPicker });
+      const synced = await syncWorkspaceSlot(slot, label, {
+        forceAccountPicker,
+        loginHint: !forceAccountPicker ? savedAcc?.email : undefined,
+      });
       const nowIso = new Date().toISOString();
       const accountDocId = `${activeUser.uid}_slot_${slot}`;
 
@@ -659,7 +694,7 @@ export default function App() {
 
       // Replace previous cached items for this slot atomically
       const batch = writeBatch(db);
-      for (const old of items.filter((i) => i.accountSlot === slot)) {
+      for (const old of itemsRef.current.filter((i) => i.accountSlot === slot)) {
         batch.delete(doc(db, 'workspaceItems', old.id));
       }
       for (const item of synced.items) {
@@ -668,6 +703,8 @@ export default function App() {
       }
       await batch.commit();
 
+      lastAutoSyncMsRef.current = Date.now();
+      setLastAutoSyncAt(nowIso);
       setSlotTokenTick((t) => t + 1);
       if (synced.warnings.length > 0) {
         setAlertMessage(
@@ -675,7 +712,7 @@ export default function App() {
         );
       } else {
         setStatusMessage(
-          `Synced ${synced.items.length} items from ${label} (${synced.email}).`
+          `Synced ${synced.items.length} items from ${label} (${synced.email}). Auto-sync active every ${autoSyncMinutes || 12} min.`
         );
       }
     } catch (err) {
@@ -808,10 +845,90 @@ export default function App() {
     }
   }
 
+  async function handleAddDailyTodo(title: string, priority: PriorityLevel): Promise<boolean> {
+    const clean = title.trim();
+    if (!clean) return false;
+    const activeUser = await ensureSignedIn();
+    if (!activeUser) return false;
+    const nowIso = new Date().toISOString();
+    const todayIso = getLocalDateISO();
+    try {
+      await addDoc(collection(db, 'reminders'), {
+        ownerId: activeUser.uid,
+        title: clean.slice(0, 240),
+        category: 'personal',
+        dueAt: '',
+        priority,
+        completed: false,
+        linkedGoalId: '',
+        notes: encodeDailyTodoNotes(todayIso),
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+      setStatusMessage(`Added "${clean.slice(0, 60)}" to today's To-Do list.`);
+      return true;
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, 'reminders');
+      return false;
+    }
+  }
+
+  async function handleCarryOverBatch(keepIds: string[], deleteIds: string[]) {
+    const activeUser = auth.currentUser;
+    if (!activeUser) return;
+    if (keepIds.length === 0 && deleteIds.length === 0) return;
+
+    const todayIso = getLocalDateISO();
+    const nowIso = new Date().toISOString();
+    const batch = writeBatch(db);
+
+    for (const id of keepIds) {
+      const rem = reminders.find((r) => r.id === id);
+      if (!rem) continue;
+      const parsed = parseDailyTodo(rem);
+      batch.update(doc(db, 'reminders', id), {
+        notes: encodeDailyTodoNotes(todayIso, parsed.userNotes, parsed.todoDate),
+        updatedAt: nowIso,
+      });
+    }
+    for (const id of deleteIds) {
+      batch.delete(doc(db, 'reminders', id));
+    }
+
+    try {
+      await batch.commit();
+      setStatusMessage(
+        `Carry-over updated: kept ${keepIds.length} task${keepIds.length === 1 ? '' : 's'} for today, deleted ${deleteIds.length}.`
+      );
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, 'reminders/carry-over');
+    }
+  }
+
+  async function handleSimulateYesterdayTask(rem: Reminder) {
+    if (!auth.currentUser) return;
+    const parsed = parseDailyTodo(rem);
+    const yesterdayIso = getOffsetLocalDateISO(-1);
+    try {
+      await updateDoc(doc(db, 'reminders', rem.id), {
+        notes: encodeDailyTodoNotes(yesterdayIso, parsed.userNotes),
+        updatedAt: new Date().toISOString(),
+      });
+      setStatusMessage(
+        `Previewing next-day rollover: "${rem.title.slice(0, 50)}" moved to yesterday so you can test Keep vs Delete.`
+      );
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `reminders/${rem.id}`);
+    }
+  }
+
   async function handleFetchFilmBlueprint(params: {
     idea: string;
     targetMinutes: FilmTargetMinutes;
     resolution: FilmResolution;
+    languageCode?: string;
+    languageName?: string;
+    lipSyncMode?: LipSyncMode;
     geminiApiKey?: string;
   }): Promise<Partial<FeatureFilmBlueprint> | null> {
     const activeUser = auth.currentUser;
@@ -829,6 +946,9 @@ export default function App() {
         idea: params.idea,
         targetMinutes: params.targetMinutes,
         resolution: params.resolution,
+        languageCode: params.languageCode,
+        languageName: params.languageName,
+        lipSyncMode: params.lipSyncMode,
       }),
     });
     if (!resp.ok) return null;
@@ -838,6 +958,7 @@ export default function App() {
   async function handleSynthesizeFilmTts(params: {
     lines: Array<{ speaker: string; style: string; text: string }>;
     speakerVoices: Record<string, string>;
+    languageName?: string;
     geminiApiKey?: string;
   }): Promise<Blob> {
     const activeUser = await ensureSignedIn();
@@ -854,6 +975,7 @@ export default function App() {
       body: JSON.stringify({
         lines: params.lines,
         speakerVoices: params.speakerVoices,
+        languageName: params.languageName,
       }),
     });
     if (!resp.ok) {
@@ -1014,9 +1136,11 @@ export default function App() {
   async function handleGenerateNativeAiVideo(params: {
     prompt: string;
     aspectRatio: VideoAspectRatio;
-    durationSeconds: VideoDurationSeconds;
+    durationSeconds: number;
     resolution: VideoResolution;
     extensionPrompts: string[];
+    languageName?: string;
+    lipSyncMode?: LipSyncMode;
     geminiApiKey?: string;
   }): Promise<{ blob: Blob; fileName: string; model: string; interactionId?: string }> {
     const activeUser = await ensureSignedIn();
@@ -1040,6 +1164,8 @@ export default function App() {
         durationSeconds: params.durationSeconds,
         resolution: params.resolution,
         extensionPrompts: params.extensionPrompts,
+        languageName: params.languageName,
+        lipSyncMode: params.lipSyncMode,
       }),
     });
     if (!resp.ok) {
@@ -1379,6 +1505,13 @@ export default function App() {
   const slotLabelsRef = useRef<Record<AccountSlot, string>>(slotLabels);
   slotLabelsRef.current = slotLabels;
 
+  const liveAccountsCount = useMemo(
+    () => ([1, 2, 3] as AccountSlot[]).filter((s) => connectedSlots[s]).length,
+    [connectedSlots]
+  );
+
+  const dailyTodoSummary = useMemo(() => partitionDailyTodos(reminders), [reminders]);
+
   const silentSyncAllConnectedSlots = useCallback(async () => {
     const activeUser = auth.currentUser;
     if (!activeUser) return;
@@ -1425,25 +1558,43 @@ export default function App() {
       }
       setSlotTokenTick((t) => t + 1);
       if (refreshedCount > 0) {
-        setLastAutoSyncAt(new Date().toISOString());
+        const nowMs = Date.now();
+        lastAutoSyncMsRef.current = nowMs;
+        setLastAutoSyncAt(new Date(nowMs).toISOString());
       }
     } finally {
       setAutoSyncing(false);
     }
   }, []);
 
-  // Visibility-aware background Auto-Sync Pulse (pauses in hidden tabs)
+  // Automatic 10-15 min 3-Account Re-Sync Engine (visibility & online catch-up aware)
   useEffect(() => {
-    if (!user || autoSyncMinutes === 0) return;
+    if (!user || autoSyncMinutes === 0 || liveAccountsCount === 0) {
+      setNextAutoSyncAt(null);
+      return;
+    }
+
+    const intervalMs = autoSyncMinutes * 60_000;
     let intervalId: number | null = null;
+
+    const scheduleNextStamp = () => {
+      const base = lastAutoSyncMsRef.current || Date.now();
+      const target = base + intervalMs;
+      setNextAutoSyncAt(target > Date.now() ? target : Date.now() + intervalMs);
+    };
+
+    const runCycle = () => {
+      if (document.visibilityState === 'visible') {
+        void silentSyncAllConnectedSlots().finally(() => {
+          setNextAutoSyncAt(Date.now() + intervalMs);
+        });
+      }
+    };
 
     const startTimer = () => {
       if (intervalId !== null || document.visibilityState !== 'visible') return;
-      intervalId = window.setInterval(() => {
-        if (document.visibilityState === 'visible') {
-          void silentSyncAllConnectedSlots();
-        }
-      }, autoSyncMinutes * 60_000);
+      scheduleNextStamp();
+      intervalId = window.setInterval(runCycle, intervalMs);
     };
 
     const stopTimer = () => {
@@ -1453,8 +1604,12 @@ export default function App() {
       }
     };
 
-    const onVisibilityChange = () => {
-      if (document.visibilityState === 'visible') {
+    const onVisibilityOrOnline = () => {
+      if (document.visibilityState === 'visible' && navigator.onLine !== false) {
+        const elapsed = Date.now() - (lastAutoSyncMsRef.current || 0);
+        if (lastAutoSyncMsRef.current > 0 && elapsed >= intervalMs) {
+          runCycle();
+        }
         startTimer();
       } else {
         stopTimer();
@@ -1462,12 +1617,14 @@ export default function App() {
     };
 
     startTimer();
-    document.addEventListener('visibilitychange', onVisibilityChange);
+    document.addEventListener('visibilitychange', onVisibilityOrOnline);
+    window.addEventListener('online', onVisibilityOrOnline);
     return () => {
       stopTimer();
-      document.removeEventListener('visibilitychange', onVisibilityChange);
+      document.removeEventListener('visibilitychange', onVisibilityOrOnline);
+      window.removeEventListener('online', onVisibilityOrOnline);
     };
-  }, [user, autoSyncMinutes, silentSyncAllConnectedSlots]);
+  }, [user, autoSyncMinutes, liveAccountsCount, silentSyncAllConnectedSlots]);
 
   // Optional Desktop Alerts for meetings starting within 1-10 minutes
   useEffect(() => {
@@ -2071,7 +2228,7 @@ export default function App() {
   ];
 
   return (
-    <div className="atelier-shell flex min-h-screen flex-col text-slate-100 md:flex-row">
+    <div className="atelier-shell flex min-h-dvh flex-col text-slate-100 md:h-dvh md:flex-row md:overflow-hidden">
       {/* Architectural Obsidian Sidebar */}
       <aside className="flex w-full shrink-0 flex-col border-b border-white/[0.08] bg-[#0d0d10]/95 backdrop-blur-md md:w-64 md:border-r md:border-b-0">
         <div className="flex items-center justify-between gap-2 px-5 py-4 md:py-6">
@@ -2091,16 +2248,14 @@ export default function App() {
             </div>
           </div>
 
-          {!isStandalonePwa && (
-            <button
-              type="button"
-              onClick={() => void handleInstallPwa()}
-              className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-white/[0.12] bg-white/[0.04] px-2.5 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-white/[0.08] md:hidden"
-            >
-              <Smartphone className="h-3.5 w-3.5 text-[#d8a84e]" aria-hidden="true" />
-              <span>Install</span>
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={() => setInstallModalOpen(true)}
+            className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[#d8a84e]/40 bg-[#d8a84e]/10 px-2.5 py-1.5 text-xs font-semibold text-[#f4dfb4] transition hover:bg-[#d8a84e]/20 md:hidden"
+          >
+            <Download className="h-3.5 w-3.5 text-[#d8a84e]" aria-hidden="true" />
+            <span>App</span>
+          </button>
         </div>
 
         {/* Mobile single-row scrollable nav */}
@@ -2162,16 +2317,14 @@ export default function App() {
         </nav>
 
         <div className="border-t border-white/[0.08] p-4">
-          {!isStandalonePwa && (
-            <button
-              type="button"
-              onClick={() => void handleInstallPwa()}
-              className="mb-3 hidden w-full cursor-pointer items-center justify-center gap-2 rounded-lg border border-white/[0.12] bg-white/[0.03] px-3 py-2 text-xs font-medium text-slate-200 transition hover:bg-white/[0.07] md:flex"
-            >
-              <Download className="h-3.5 w-3.5 text-[#d8a84e]" aria-hidden="true" />
-              <span>{installPromptEvent ? 'Install App on Device' : 'Add to Phone Home Screen'}</span>
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={() => setInstallModalOpen(true)}
+            className="mb-3 hidden w-full cursor-pointer items-center justify-center gap-2 rounded-lg border border-[#d8a84e]/35 bg-[#d8a84e]/10 px-3 py-2 text-xs font-semibold text-[#f4dfb4] transition hover:bg-[#d8a84e]/20 md:flex"
+          >
+            <Download className="h-3.5 w-3.5 text-[#d8a84e]" aria-hidden="true" />
+            <span>Download App (Android &amp; PC)</span>
+          </button>
 
           {authReady && user ? (
             <div className="space-y-3">
@@ -2226,8 +2379,8 @@ export default function App() {
         </div>
       </aside>
 
-      {/* Main Editorial Workspace */}
-      <main className="mobile-main-pad flex-1 overflow-y-auto px-4 py-6 sm:px-6 md:px-10 md:py-9">
+      {/* Main Editorial Workspace — native document scroll on mobile (fixes Android PWA scroll lock!), independent pane scroll on desktop */}
+      <main className="mobile-main-pad flex-1 px-4 py-6 sm:px-6 md:overflow-y-auto md:px-10 md:py-9">
         <div className="mx-auto max-w-6xl space-y-7">
           {/* Status / Alert Banners */}
           {alertMessage && (
@@ -2272,7 +2425,7 @@ export default function App() {
                   Private Cloud Sync
                 </p>
                 <p className="mt-1 text-base font-medium text-slate-100">
-                  Orchestrate your 3 accounts, multi-horizon tasks, watch fitness &amp; 3D cinema studio in one quiet space
+                  Orchestrate your 3 accounts, daily to-do carry-over, watch fitness &amp; 3D cinema studio in one quiet space
                 </p>
                 <p className="mt-1 text-xs leading-relaxed text-slate-400">
                   Sign in with Google whenever you are ready to sync private Firestore data or link your accounts.
@@ -2300,25 +2453,39 @@ export default function App() {
           {/* TAB 1: COMMAND CENTER */}
           {activeTab === 'command' && (
             <div className="space-y-7">
-              {/* Editorial Masthead */}
-              <header className="flex flex-wrap items-end justify-between gap-5 border-b border-white/[0.08] pb-6">
+              {/* Inspiring Daily Motivation Hero + Live Momentum Ring + 10-15m Auto-Sync Bar */}
+              <MotivationHero
+                userName={user?.displayName}
+                affirmationsDone={affirmationProgress.done}
+                affirmationsTotal={affirmationProgress.total}
+                todosDone={dailyTodoSummary.completedTodayCount}
+                todosTotal={dailyTodoSummary.totalTodayCount}
+                readinessScore={coachingPlan?.readinessScore ?? liveReadiness ?? undefined}
+                liveAccountsCount={liveAccountsCount}
+                savedAccountsCount={accounts.length}
+                autoSyncMinutes={autoSyncMinutes}
+                onChangeAutoSyncMinutes={setAutoSyncMinutes}
+                nextAutoSyncAt={nextAutoSyncAt}
+                lastAutoSyncAt={lastAutoSyncAt}
+                syncingAll={autoSyncing}
+                onSyncAllLive={() => void silentSyncAllConnectedSlots()}
+                onOpenAccounts={() => setActiveTab('workspace')}
+                onOpenInstallApp={() => setInstallModalOpen(true)}
+                affirmationsList={morningRitualConfig.affirmations}
+              />
+
+              {/* Quick Studio / Assistant / Plan Action Bar */}
+              <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <p className="text-xs font-medium tracking-wide text-slate-400">
-                    {formattedToday}
-                  </p>
-                  <h1 className="atelier-display-title mt-1">
-                    {timeGreeting}
-                    {user?.displayName ? `, ${user.displayName.split(' ')[0]}` : ''}
-                  </h1>
-                  <p className="mt-1.5 max-w-xl text-sm text-slate-400">
-                    Your live briefing across 3 Google Workspace accounts, Nothing Watch readiness, personal activities, and 3D Cinema Studio.
+                    {formattedToday} • {timeGreeting}
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2.5">
                   <button
                     type="button"
                     onClick={() => setActiveTab('studio')}
-                    className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-white/[0.12] bg-white/[0.03] px-4 py-2.5 text-sm font-medium text-slate-100 transition hover:bg-white/[0.08]"
+                    className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-white/[0.12] bg-white/[0.03] px-3.5 py-2 text-xs font-medium text-slate-100 transition hover:bg-white/[0.08]"
                   >
                     <Clapperboard className="h-4 w-4 text-[#d8a84e]" aria-hidden="true" />
                     <span>Cinema Studio</span>
@@ -2326,7 +2493,7 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => setActiveTab('assistant')}
-                    className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-white/[0.12] bg-white/[0.03] px-4 py-2.5 text-sm font-medium text-slate-100 transition hover:bg-white/[0.08]"
+                    className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-white/[0.12] bg-white/[0.03] px-3.5 py-2 text-xs font-medium text-slate-100 transition hover:bg-white/[0.08]"
                   >
                     <Bot className="h-4 w-4 text-slate-300" aria-hidden="true" />
                     <span>AI Assistant</span>
@@ -2335,13 +2502,13 @@ export default function App() {
                     type="button"
                     onClick={handleGenerateCoachingPlan}
                     disabled={generatingPlan}
-                    className="inline-flex cursor-pointer items-center gap-2 rounded-xl bg-[#d8a84e] px-4 py-2.5 text-sm font-semibold text-[#0a0a0c] transition hover:bg-[#e5bc6c] disabled:opacity-60"
+                    className="inline-flex cursor-pointer items-center gap-2 rounded-xl bg-[#d8a84e] px-4 py-2 text-xs font-semibold text-[#0a0a0c] transition hover:bg-[#e5bc6c] disabled:opacity-60"
                   >
                     <Sparkles className="h-4 w-4" aria-hidden="true" />
                     <span>{generatingPlan ? 'Building Plan...' : 'Generate Daily Plan'}</span>
                   </button>
                 </div>
-              </header>
+              </div>
 
               {/* Unified Hairline KPI Ribbon */}
               <div className="atelier-surface grid grid-cols-2 divide-y divide-white/[0.07] rounded-2xl lg:grid-cols-4 lg:divide-x lg:divide-y-0">
@@ -2351,7 +2518,7 @@ export default function App() {
                   </p>
                   <p className="atelier-kpi-value mt-2">{accounts.length} / 3</p>
                   <p className="mt-1.5 text-xs text-slate-400">
-                    {highPriorityEmails.length} priority email(s)
+                    {liveAccountsCount} live • {highPriorityEmails.length} priority email(s)
                   </p>
                 </div>
                 <div className="p-5">
@@ -2389,16 +2556,31 @@ export default function App() {
                 </div>
                 <div className="p-5">
                   <p className="text-[11px] font-medium uppercase tracking-[0.1em] text-slate-400">
-                    Active Focus
+                    Today&rsquo;s To-Dos
                   </p>
-                  <p className="atelier-kpi-value mt-2">{openReminders.length}</p>
+                  <p className="atelier-kpi-value mt-2">
+                    {dailyTodoSummary.completedTodayCount}/{dailyTodoSummary.totalTodayCount}
+                  </p>
                   <p className="mt-1.5 text-xs text-slate-400">
-                    open task(s) • {activeGoals.length} goal(s)
+                    {dailyTodoSummary.pendingCarryOverTodos.length > 0
+                      ? `${dailyTodoSummary.pendingCarryOverTodos.length} rollover to review`
+                      : `${openReminders.length} total open • ${activeGoals.length} goal(s)`}
                   </p>
                 </div>
               </div>
 
-              {/* Morning Wake-Up & Affirmations Ritual */}
+              {/* Smart Daily To-Do List with Next-Day Selective Carry-Over */}
+              <DailyTodoListCard
+                reminders={reminders}
+                signedIn={Boolean(user)}
+                onAddDailyTodo={handleAddDailyTodo}
+                onToggleTodo={handleToggleReminder}
+                onDeleteTodo={handleDeleteTaskWithFeedback}
+                onCarryOverBatch={handleCarryOverBatch}
+                onSimulateYesterdayTask={handleSimulateYesterdayTask}
+              />
+
+              {/* Morning Wake-Up & 10 HRCM Affirmations Ritual */}
               <MorningRitualCard
                 config={morningRitualConfig}
                 latestHealth={latestHealth}
@@ -2409,6 +2591,11 @@ export default function App() {
                 onSaveConfig={handleSaveMorningRitual}
                 onTriggerWakeUpSync={handleTriggerWakeUpSync}
                 onOpenFitness={() => setActiveTab('health')}
+                onCompletedCountChange={(done, total) =>
+                  setAffirmationProgress((prev) =>
+                    prev.done === done && prev.total === total ? prev : { done, total }
+                  )
+                }
               />
 
               {/* Conflict Alert */}
@@ -2425,7 +2612,7 @@ export default function App() {
                     {conflicts.map((c) => (
                       <li
                         key={c.id}
-                        className="rounded-lg border border-rose-500/20 bg-slate-950/60 px-3 py-2"
+                        className="rounded-lg border border-rose-500/20 bg-[#0e0e11]/80 px-3 py-2"
                       >
                         <strong>{c.eventA.accountLabel}:</strong> {c.eventA.title} overlaps with{' '}
                         <strong>{c.eventB.accountLabel}:</strong> {c.eventB.title} (
@@ -2438,22 +2625,22 @@ export default function App() {
 
               {/* Coaching Plan Output */}
               {coachingPlan && (
-                <div className="rounded-2xl border border-indigo-500/30 bg-gradient-to-br from-indigo-950/40 via-slate-900 to-slate-900 p-6">
+                <div className="atelier-surface rounded-2xl border border-[#d8a84e]/35 p-6">
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <div>
-                      <h3 className="flex items-center gap-2 text-base font-semibold text-white">
-                        <Flame className="h-4 w-4 text-amber-400" />
-                        Today’s Coaching & Orchestration Plan
+                      <h3 className="flex items-center gap-2 text-base font-semibold text-slate-100">
+                        <Flame className="h-4 w-4 text-[#d8a84e]" />
+                        Today&rsquo;s Coaching &amp; Orchestration Plan
                       </h3>
                       <p className="mt-1 text-sm text-slate-300">{coachingPlan.coachSummary}</p>
                     </div>
                     <div className="flex flex-wrap items-center gap-2">
                       {coachingPlan.coachMode && (
-                        <span className="rounded-full border border-indigo-500/30 bg-indigo-500/15 px-3 py-1 text-xs font-semibold text-indigo-200">
+                        <span className="rounded-full border border-[#d8a84e]/35 bg-[#d8a84e]/10 px-3 py-1 text-xs font-semibold text-[#f4dfb4]">
                           {coachingPlan.coachMode === 'gemini' ? 'AI Coach' : 'Baseline Coach'}
                         </span>
                       )}
-                      <span className="rounded-full border border-sky-500/30 bg-sky-500/15 px-3 py-1 text-xs font-semibold uppercase tracking-wide text-sky-300">
+                      <span className="rounded-full border border-emerald-500/30 bg-emerald-500/15 px-3 py-1 text-xs font-semibold uppercase tracking-wide text-emerald-300">
                         {coachingPlan.readinessBand} • {coachingPlan.calendarLoad} load
                       </span>
                     </div>
@@ -2463,11 +2650,11 @@ export default function App() {
                   )}
 
                   <div className="mt-5 grid gap-4 md:grid-cols-2">
-                    <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-4">
+                    <div className="atelier-well rounded-xl p-4">
                       <p className="text-xs font-semibold uppercase tracking-wider text-emerald-400">
                         Recommended Workout
                       </p>
-                      <p className="mt-1.5 text-sm font-semibold text-white">
+                      <p className="mt-1.5 text-sm font-semibold text-slate-100">
                         {coachingPlan.workoutRecommendation.title}
                       </p>
                       <p className="mt-1 text-xs text-slate-300">
@@ -2478,14 +2665,14 @@ export default function App() {
                         {coachingPlan.workoutRecommendation.reason}
                       </p>
                     </div>
-                    <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-4">
-                      <p className="text-xs font-semibold uppercase tracking-wider text-sky-400">
+                    <div className="atelier-well rounded-xl p-4">
+                      <p className="text-xs font-semibold uppercase tracking-wider text-[#d8a84e]">
                         Focus Blocks
                       </p>
                       <ul className="mt-2 space-y-2 text-xs">
                         {coachingPlan.focusBlocks.map((b) => (
                           <li key={b.window}>
-                            <span className="font-semibold text-white">{b.window}:</span>{' '}
+                            <span className="font-semibold text-slate-100">{b.window}:</span>{' '}
                             <span className="text-slate-200">{b.focus}</span>
                             <p className="text-slate-400">{b.why}</p>
                           </li>
@@ -2496,20 +2683,20 @@ export default function App() {
                 </div>
               )}
 
-              {/* Quick Add Reminder + Top Goals */}
+              {/* Quick Add Activity + Top Goals */}
               <div className="grid gap-6 lg:grid-cols-2">
                 <form
                   onSubmit={handleAddReminder}
-                  className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5"
+                  className="atelier-surface rounded-2xl p-5"
                 >
                   <div className="flex items-center justify-between">
-                    <h3 className="text-sm font-semibold text-white">Quick Task / Activity</h3>
+                    <h3 className="text-sm font-semibold text-slate-100">Quick Multi-Horizon Activity</h3>
                     <button
                       type="button"
                       onClick={() => setActiveTab('reminders')}
-                      className="cursor-pointer text-xs font-medium text-sky-400 hover:text-sky-300"
+                      className="cursor-pointer text-xs font-medium text-[#d8a84e] hover:underline"
                     >
-                      All Horizons & Presets
+                      All Horizons &amp; Presets
                     </button>
                   </div>
                   <div className="mt-3 flex gap-2">
@@ -2519,11 +2706,11 @@ export default function App() {
                       onChange={(e) => setRemTitle(e.target.value)}
                       placeholder="e.g., Dinner at 8pm, Outskill Session, PTE Speaking..."
                       maxLength={240}
-                      className="flex-1 rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2 text-sm text-white placeholder-slate-500 focus:border-sky-500 focus:outline-none"
+                      className="flex-1 rounded-xl border border-white/[0.1] bg-[#0e0e11] px-3.5 py-2 text-sm text-slate-100 placeholder-slate-500 focus:border-[#d8a84e] focus:outline-none"
                     />
                     <button
                       type="submit"
-                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-sky-500 px-4 py-2 text-sm font-semibold text-slate-950 transition hover:bg-sky-400"
+                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-[#d8a84e] px-4 py-2 text-sm font-semibold text-[#0a0a0c] transition hover:bg-[#e5bc6c]"
                     >
                       <Plus className="h-4 w-4" /> Add
                     </button>
@@ -2532,7 +2719,7 @@ export default function App() {
                     {openReminders.slice(0, 4).map((r) => (
                       <div
                         key={r.id}
-                        className="flex items-center justify-between gap-3 rounded-xl border border-slate-800/80 bg-slate-950/60 px-3 py-2 text-sm"
+                        className="atelier-well flex items-center justify-between gap-3 rounded-xl px-3 py-2 text-sm"
                       >
                         <button
                           type="button"
@@ -2552,18 +2739,18 @@ export default function App() {
                       </div>
                     ))}
                     {openReminders.length === 0 && (
-                      <p className="text-xs text-slate-500">No open reminders yet.</p>
+                      <p className="text-xs text-slate-500">No open activities yet.</p>
                     )}
                   </div>
                 </form>
 
-                <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5">
+                <div className="atelier-surface rounded-2xl p-5">
                   <div className="flex items-center justify-between">
-                    <h3 className="text-sm font-semibold text-white">Top Active Goals</h3>
+                    <h3 className="text-sm font-semibold text-slate-100">Top Active Goals</h3>
                     <button
                       type="button"
                       onClick={() => setActiveTab('goals')}
-                      className="cursor-pointer text-xs font-medium text-sky-400 hover:text-sky-300"
+                      className="cursor-pointer text-xs font-medium text-[#d8a84e] hover:underline"
                     >
                       Manage
                     </button>
@@ -2573,14 +2760,14 @@ export default function App() {
                       <div key={g.id} className="space-y-1.5">
                         <div className="flex items-center justify-between text-xs">
                           <span className="font-medium text-slate-200">{g.title}</span>
-                          <span className="text-sky-300">{g.progress}%</span>
+                          <span className="atelier-mono text-[#d8a84e]">{g.progress}%</span>
                         </div>
-                        <div className="h-2 overflow-hidden rounded-full bg-slate-800">
-                          <div
-                            className="h-full rounded-full bg-gradient-to-r from-sky-500 to-indigo-500 transition-all"
-                            style={{ width: `${g.progress}%` }}
-                          />
-                        </div>
+                        <progress
+                          className="os-progress w-full"
+                          value={g.progress}
+                          max={100}
+                          aria-label={`${g.title} progress`}
+                        />
                       </div>
                     ))}
                     {activeGoals.length === 0 && (
@@ -2597,11 +2784,48 @@ export default function App() {
           {/* TAB 2: 3-ACCOUNT WORKSPACE HUB */}
           {activeTab === 'workspace' && (
             <div className="space-y-6">
-              <div>
-                <h2 className="text-2xl font-bold tracking-tight text-white">3-Account Hub</h2>
-                <p className="text-sm text-slate-400">
-                  Connect all three Google accounts with in-memory session tokens to unify Gmail, Calendar, Meet, Drive, and Tasks.
-                </p>
+              <div className="flex flex-wrap items-end justify-between gap-4 border-b border-white/[0.08] pb-5">
+                <div>
+                  <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-[#d8a84e]">
+                    Automatic 10–15 Min Sync Engine
+                  </p>
+                  <h2 className="atelier-display-title mt-1">3-Account Hub</h2>
+                  <p className="mt-1 text-sm text-slate-400">
+                    Connect all three Google accounts once per session—Personal OS automatically re-syncs Gmail, Calendar, Meet, Drive, and Tasks every {autoSyncMinutes || 12} minutes.
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    aria-label="3-Account Auto-Sync interval"
+                    value={autoSyncMinutes}
+                    onChange={(e) =>
+                      setAutoSyncMinutes(Number(e.target.value) as AutoSyncIntervalMinutes)
+                    }
+                    className="rounded-xl border border-white/[0.12] bg-[#0e0e11] px-3 py-2 text-xs font-semibold text-[#f4dfb4]"
+                  >
+                    <option value={10}>Auto-Sync: Every 10 min</option>
+                    <option value={12}>Auto-Sync: Every 12 min</option>
+                    <option value={15}>Auto-Sync: Every 15 min</option>
+                    <option value={0}>Auto-Sync: Manual Only</option>
+                  </select>
+                  <button
+                    type="button"
+                    disabled={autoSyncing || liveAccountsCount === 0}
+                    onClick={() => void silentSyncAllConnectedSlots()}
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-[#d8a84e] px-3.5 py-2 text-xs font-semibold text-[#0a0a0c] transition hover:bg-[#e5bc6c] disabled:opacity-50"
+                  >
+                    <RefreshCw
+                      className={`h-3.5 w-3.5 ${autoSyncing ? 'animate-spin' : ''}`}
+                      aria-hidden="true"
+                    />
+                    <span>
+                      {autoSyncing
+                        ? 'Syncing All...'
+                        : `Sync All Connected (${liveAccountsCount}/3)`}
+                    </span>
+                  </button>
+                </div>
               </div>
 
               {!isClientIdConfigured() && (
@@ -2625,25 +2849,26 @@ export default function App() {
                 {([1, 2, 3] as AccountSlot[]).map((slot) => {
                   const saved = accounts.find((a) => a.slot === slot);
                   const live = connectedSlots[slot];
+                  const ttlMin = live ? Math.max(1, Math.ceil(getSlotTokenRemainingSeconds(slot) / 60)) : 0;
                   return (
                     <div
                       key={slot}
-                      className="flex flex-col justify-between gap-4 rounded-2xl border border-slate-800 bg-slate-900/70 p-5"
+                      className="atelier-surface flex flex-col justify-between gap-4 rounded-2xl p-5"
                     >
                       <div className="space-y-3">
-                        <div className="flex items-center justify-between">
+                        <div className="flex items-center justify-between gap-2">
                           <span className="text-xs font-semibold uppercase tracking-wider text-slate-400">
                             Slot {slot}
                           </span>
                           <span
-                            className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                            className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[10px] font-semibold ${
                               live
                                 ? 'bg-emerald-500/15 text-emerald-300'
-                                : 'bg-slate-800 text-slate-400'
+                                : 'bg-white/[0.06] text-slate-400'
                             }`}
                           >
                             <ShieldCheck className="h-3 w-3" />
-                            {live ? 'Live Session' : 'Disconnected'}
+                            {live ? `Auto-Syncing • ${ttlMin}m left` : saved ? 'Session Expired (1-Tap)' : 'Disconnected'}
                           </span>
                         </div>
 
@@ -2655,7 +2880,7 @@ export default function App() {
                           }
                           maxLength={60}
                           aria-label={`Label for account slot ${slot}`}
-                          className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-sm font-semibold text-white focus:border-sky-500 focus:outline-none"
+                          className="w-full rounded-lg border border-white/[0.1] bg-[#0e0e11] px-3 py-1.5 text-sm font-semibold text-slate-100 focus:border-[#d8a84e] focus:outline-none"
                         />
 
                         <p className="truncate text-xs text-slate-400">
@@ -2663,19 +2888,19 @@ export default function App() {
                         </p>
 
                         {saved && (
-                          <div className="grid grid-cols-3 gap-2 rounded-xl border border-slate-800/80 bg-slate-950/60 p-2.5 text-center">
+                          <div className="atelier-well grid grid-cols-3 gap-2 rounded-xl p-2.5 text-center">
                             <div>
-                              <p className="text-sm font-bold text-white">{saved.unreadCount}</p>
+                              <p className="atelier-mono text-sm font-bold text-slate-100">{saved.unreadCount}</p>
                               <p className="text-[10px] text-slate-400">Unread</p>
                             </div>
                             <div>
-                              <p className="text-sm font-bold text-white">
+                              <p className="atelier-mono text-sm font-bold text-slate-100">
                                 {saved.upcomingEventsCount}
                               </p>
                               <p className="text-[10px] text-slate-400">Events</p>
                             </div>
                             <div>
-                              <p className="text-sm font-bold text-white">
+                              <p className="atelier-mono text-sm font-bold text-slate-100">
                                 {saved.recentFilesCount}
                               </p>
                               <p className="text-[10px] text-slate-400">Files</p>
@@ -2689,30 +2914,34 @@ export default function App() {
                           label={
                             syncingSlot === slot
                               ? 'Syncing...'
-                              : saved
-                                ? 'Sync Again'
-                                : `Connect Slot ${slot}`
+                              : live
+                                ? 'Sync Now'
+                                : saved
+                                  ? `Reconnect ${slotLabels[slot]}`
+                                  : `Connect Slot ${slot}`
                           }
                           disabled={syncingSlot !== null}
-                          onClick={() => void handleConnectAndSyncSlot(slot, !live)}
+                          onClick={() => void handleConnectAndSyncSlot(slot, !saved)}
                           className="w-full"
                         />
-                        {live && (
+                        {(live || saved) && (
                           <div className="flex items-center justify-between text-[11px]">
                             <button
                               type="button"
                               onClick={() => void handleConnectAndSyncSlot(slot, true)}
-                              className="inline-flex cursor-pointer items-center gap-1 text-sky-400 hover:underline"
+                              className="inline-flex cursor-pointer items-center gap-1 text-[#d8a84e] hover:underline"
                             >
                               <RefreshCw className="h-3 w-3" /> Switch Account
                             </button>
-                            <button
-                              type="button"
-                              onClick={() => handleDisconnectSlot(slot)}
-                              className="cursor-pointer text-slate-400 hover:text-rose-300"
-                            >
-                              Clear Token
-                            </button>
+                            {live && (
+                              <button
+                                type="button"
+                                onClick={() => handleDisconnectSlot(slot)}
+                                className="cursor-pointer text-slate-400 hover:text-rose-300"
+                              >
+                                Clear Token
+                              </button>
+                            )}
                           </div>
                         )}
                       </div>
@@ -2722,10 +2951,10 @@ export default function App() {
               </div>
 
               {/* Connection Diagnostics */}
-              <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5">
+              <div className="atelier-surface rounded-2xl p-5">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
-                    <h3 className="text-sm font-semibold text-white">Connection Diagnostics</h3>
+                    <h3 className="text-sm font-semibold text-slate-100">Connection Diagnostics</h3>
                     <p className="text-xs text-slate-400">
                       Quick check when linking your 3 Google accounts (Gmail, Calendar, Drive, Tasks).
                     </p>
@@ -2742,22 +2971,22 @@ export default function App() {
                 </div>
 
                 <div className="mt-4 grid gap-3 md:grid-cols-2">
-                  <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3 text-xs">
+                  <div className="atelier-well rounded-xl p-3 text-xs">
                     <p className="text-slate-400">Current Origin (add to Authorized JavaScript origins)</p>
                     <div className="mt-1.5 flex items-center justify-between gap-2">
-                      <code className="truncate font-mono text-sky-300">
+                      <code className="truncate font-mono text-[#d8a84e]">
                         {window.location.origin}
                       </code>
                       <button
                         type="button"
                         onClick={() => void copyWithFeedback('origin', window.location.origin)}
-                        className="shrink-0 cursor-pointer rounded-md border border-slate-700 px-2 py-1 text-[10px] font-medium text-slate-200 hover:bg-slate-800"
+                        className="shrink-0 cursor-pointer rounded-md border border-white/[0.12] px-2 py-1 text-[10px] font-medium text-slate-200 hover:bg-white/[0.08]"
                       >
                         {copiedKey === 'origin' ? 'Copied' : 'Copy'}
                       </button>
                     </div>
                   </div>
-                  <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3 text-xs">
+                  <div className="atelier-well rounded-xl p-3 text-xs">
                     <p className="text-slate-400">Active OAuth Web Client ID</p>
                     <code className="mt-1.5 block truncate font-mono text-slate-200">
                       {resolveClientId() || 'Not configured'}
@@ -2765,24 +2994,24 @@ export default function App() {
                   </div>
                 </div>
 
-                <details className="mt-3 rounded-xl border border-slate-800/80 bg-slate-950/40 px-3.5 py-2.5 text-[11px] text-slate-300">
+                <details className="mt-3 rounded-xl border border-white/[0.08] bg-[#0e0e11]/70 px-3.5 py-2.5 text-[11px] text-slate-300">
                   <summary className="cursor-pointer select-none font-medium text-slate-400 hover:text-slate-200">
                     Troubleshooting reference (expand only if you see an error during sign-in)
                   </summary>
                   <div className="mt-3 grid gap-2 md:grid-cols-3">
-                    <div className="rounded-lg border border-slate-800/80 bg-slate-950/70 p-2.5">
+                    <div className="atelier-well rounded-lg p-2.5">
                       <p className="font-semibold text-slate-200">If you see Error 400: origin_mismatch</p>
                       <p className="mt-1 text-slate-400">
                         Paste the exact Current Origin above into Google Auth Platform → Clients → Authorized JavaScript origins.
                       </p>
                     </div>
-                    <div className="rounded-lg border border-slate-800/80 bg-slate-950/70 p-2.5">
+                    <div className="atelier-well rounded-lg p-2.5">
                       <p className="font-semibold text-slate-200">If you see Error 403: access_denied</p>
                       <p className="mt-1 text-slate-400">
                         Add all 3 Gmail accounts under Google Auth Platform → Audience → Test users.
                       </p>
                     </div>
-                    <div className="rounded-lg border border-slate-800/80 bg-slate-950/70 p-2.5">
+                    <div className="atelier-well rounded-lg p-2.5">
                       <p className="font-semibold text-slate-200">If you see 403 API not enabled</p>
                       <p className="mt-1 text-slate-400">
                         Enable Gmail, Google Calendar, Google Drive, and Google Tasks APIs in your OAuth project.
@@ -2800,16 +3029,16 @@ export default function App() {
               <div className="grid gap-4 md:grid-cols-2">
                 <form
                   onSubmit={requestCreateCalendarEvent}
-                  className="space-y-3 rounded-2xl border border-slate-800 bg-slate-900/70 p-5"
+                  className="atelier-surface space-y-3 rounded-2xl p-5"
                 >
-                  <h3 className="text-sm font-semibold text-white">
+                  <h3 className="text-sm font-semibold text-slate-100">
                     New Calendar Event (Confirmation Required)
                   </h3>
                   <div className="grid grid-cols-2 gap-2">
                     <select
                       value={newCalSlot}
                       onChange={(e) => setNewCalSlot(Number(e.target.value) as AccountSlot)}
-                      className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                      className="rounded-lg border border-white/[0.1] bg-[#0e0e11] px-3 py-2 text-xs text-slate-100"
                     >
                       <option value={1}>Slot 1: {slotLabels[1]}</option>
                       <option value={2}>Slot 2: {slotLabels[2]}</option>
@@ -2822,7 +3051,7 @@ export default function App() {
                       value={newCalDuration}
                       onChange={(e) => setNewCalDuration(e.target.value)}
                       placeholder="Minutes"
-                      className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                      className="rounded-lg border border-white/[0.1] bg-[#0e0e11] px-3 py-2 text-xs text-slate-100"
                     />
                   </div>
                   <input
@@ -2830,18 +3059,18 @@ export default function App() {
                     value={newCalTitle}
                     onChange={(e) => setNewCalTitle(e.target.value)}
                     placeholder="Event title (e.g., Deep Work Block)"
-                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white placeholder-slate-500"
+                    className="w-full rounded-lg border border-white/[0.1] bg-[#0e0e11] px-3 py-2 text-sm text-slate-100 placeholder-slate-500"
                   />
                   <div className="flex gap-2">
                     <input
                       type="datetime-local"
                       value={newCalStart}
                       onChange={(e) => setNewCalStart(e.target.value)}
-                      className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                      className="flex-1 rounded-lg border border-white/[0.1] bg-[#0e0e11] px-3 py-2 text-xs text-slate-100"
                     />
                     <button
                       type="submit"
-                      className="cursor-pointer rounded-lg bg-indigo-500 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-400"
+                      className="cursor-pointer rounded-lg bg-[#d8a84e] px-4 py-2 text-xs font-semibold text-[#0a0a0c] hover:bg-[#e5bc6c]"
                     >
                       Schedule
                     </button>
@@ -2850,15 +3079,15 @@ export default function App() {
 
                 <form
                   onSubmit={requestCreateGoogleTask}
-                  className="space-y-3 rounded-2xl border border-slate-800 bg-slate-900/70 p-5"
+                  className="atelier-surface space-y-3 rounded-2xl p-5"
                 >
-                  <h3 className="text-sm font-semibold text-white">
+                  <h3 className="text-sm font-semibold text-slate-100">
                     New Google Task (Confirmation Required)
                   </h3>
                   <select
                     value={newTaskSlot}
                     onChange={(e) => setNewTaskSlot(Number(e.target.value) as AccountSlot)}
-                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                    className="w-full rounded-lg border border-white/[0.1] bg-[#0e0e11] px-3 py-2 text-xs text-slate-100"
                   >
                     <option value={1}>Slot 1: {slotLabels[1]}</option>
                     <option value={2}>Slot 2: {slotLabels[2]}</option>
@@ -2869,11 +3098,11 @@ export default function App() {
                     value={newTaskTitle}
                     onChange={(e) => setNewTaskTitle(e.target.value)}
                     placeholder="Task title (e.g., Reply to client proposal)"
-                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white placeholder-slate-500"
+                    className="w-full rounded-lg border border-white/[0.1] bg-[#0e0e11] px-3 py-2 text-sm text-slate-100 placeholder-slate-500"
                   />
                   <button
                     type="submit"
-                    className="cursor-pointer rounded-lg bg-violet-500 px-4 py-2 text-xs font-semibold text-white hover:bg-violet-400"
+                    className="cursor-pointer rounded-lg bg-[#d8a84e] px-4 py-2 text-xs font-semibold text-[#0a0a0c] hover:bg-[#e5bc6c]"
                   >
                     Add Task
                   </button>
@@ -2881,16 +3110,16 @@ export default function App() {
               </div>
 
               {/* Unified Feed */}
-              <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5">
+              <div className="atelier-surface rounded-2xl p-5">
                 <div className="flex flex-wrap items-center justify-between gap-3">
-                  <h3 className="text-sm font-semibold text-white">
+                  <h3 className="text-sm font-semibold text-slate-100">
                     Unified Activity Feed ({filteredItems.length})
                   </h3>
                   <div className="flex flex-wrap gap-2">
                     <select
                       value={filterSlot}
                       onChange={(e) => setFilterSlot(Number(e.target.value) as 0 | AccountSlot)}
-                      className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200"
+                      className="rounded-lg border border-white/[0.1] bg-[#0e0e11] px-2.5 py-1.5 text-xs text-slate-200"
                     >
                       <option value={0}>All Accounts</option>
                       <option value={1}>Slot 1: {slotLabels[1]}</option>
@@ -2902,7 +3131,7 @@ export default function App() {
                       onChange={(e) =>
                         setFilterKind(e.target.value as 'all' | WorkspaceItemKind)
                       }
-                      className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200"
+                      className="rounded-lg border border-white/[0.1] bg-[#0e0e11] px-2.5 py-1.5 text-xs text-slate-200"
                     >
                       <option value="all">All Types</option>
                       <option value="email">Emails</option>
@@ -2918,14 +3147,14 @@ export default function App() {
                   {filteredItems.map((item) => (
                     <div
                       key={item.id}
-                      className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800/80 bg-slate-950/60 p-3"
+                      className="atelier-well flex flex-wrap items-center justify-between gap-3 rounded-xl p-3"
                     >
                       <div className="flex min-w-0 flex-1 items-start gap-3">
                         <div className="mt-0.5">{kindIcon(item.kind)}</div>
                         <div className="min-w-0">
-                          <p className="truncate text-sm font-medium text-white">{item.title}</p>
+                          <p className="truncate text-sm font-medium text-slate-100">{item.title}</p>
                           <p className="truncate text-xs text-slate-400">
-                            <span className="font-semibold text-sky-300">{item.accountLabel}</span>{' '}
+                            <span className="font-semibold text-[#d8a84e]">{item.accountLabel}</span>{' '}
                             • {item.subtitle || item.accountEmail}
                             {item.eventTime ? ` • ${formatTimeShort(item.eventTime)}` : ''}
                           </p>
@@ -2947,7 +3176,7 @@ export default function App() {
                             href={item.url}
                             target="_blank"
                             rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1 rounded-lg border border-slate-700 px-2.5 py-1 text-xs text-slate-300 hover:bg-slate-800"
+                            className="inline-flex items-center gap-1 rounded-lg border border-white/[0.1] px-2.5 py-1 text-xs text-slate-300 hover:bg-white/[0.06]"
                           >
                             Open <ExternalLink className="h-3 w-3" />
                           </a>
@@ -2965,16 +3194,27 @@ export default function App() {
             </div>
           )}
 
-          {/* TAB 3: PERSONAL ACTIVITIES & MULTI-HORIZON TASKS */}
+          {/* TAB 3: DAILY TO-DO + PERSONAL ACTIVITIES & MULTI-HORIZON TASKS */}
           {activeTab === 'reminders' && (
-            <ActivitiesTasksHub
-              reminders={reminders}
-              goals={goals}
-              onAddTask={handleAddStructuredTask}
-              onToggleTask={handleToggleReminder}
-              onUpdateTaskProgress={handleUpdateTaskProgress}
-              onDeleteTask={handleDeleteTaskWithFeedback}
-            />
+            <div className="space-y-7">
+              <DailyTodoListCard
+                reminders={reminders}
+                signedIn={Boolean(user)}
+                onAddDailyTodo={handleAddDailyTodo}
+                onToggleTodo={handleToggleReminder}
+                onDeleteTodo={handleDeleteTaskWithFeedback}
+                onCarryOverBatch={handleCarryOverBatch}
+                onSimulateYesterdayTask={handleSimulateYesterdayTask}
+              />
+              <ActivitiesTasksHub
+                reminders={reminders}
+                goals={goals}
+                onAddTask={handleAddStructuredTask}
+                onToggleTask={handleToggleReminder}
+                onUpdateTaskProgress={handleUpdateTaskProgress}
+                onDeleteTask={handleDeleteTaskWithFeedback}
+              />
+            </div>
           )}
 
           {/* TAB 4: FITNESS COACH & NOTHING SMARTWATCH ANALYTICS */}
@@ -3272,6 +3512,14 @@ export default function App() {
           if (!confirmBusy) setPendingConfirm(null);
         }}
         onConfirm={() => void executePendingConfirmation()}
+      />
+
+      <InstallAppModal
+        open={installModalOpen}
+        onClose={() => setInstallModalOpen(false)}
+        canInstallPwa={Boolean(installPromptEvent)}
+        isStandalonePwa={isStandalonePwa}
+        onInstallPwa={handleInstallPwa}
       />
     </div>
   );

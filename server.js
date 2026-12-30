@@ -2122,8 +2122,8 @@ app.post('/api/studio/video/storyboard', requireFirebaseAuth, async (req, res) =
 });
 
 app.post('/api/studio/video/generate', requireFirebaseAuth, async (req, res) => {
-  const prompt = String(req.body?.prompt || '').trim().slice(0, 1500);
-  if (!prompt) {
+  const rawPrompt = String(req.body?.prompt || '').trim().slice(0, 1500);
+  if (!rawPrompt) {
     return res.status(400).json({ error: 'Video prompt is required.' });
   }
 
@@ -2138,26 +2138,46 @@ app.post('/api/studio/video/generate', requireFirebaseAuth, async (req, res) => 
 
   const aspectRatio = req.body?.aspectRatio === '9:16' ? '9:16' : '16:9';
   const resolution = req.body?.resolution === '1080p' ? '1080p' : '720p';
-  const requestedDuration = [10, 15, 30].includes(Number(req.body?.durationSeconds))
-    ? Number(req.body.durationSeconds)
-    : 15;
+  const rawDuration = Math.round(Number(req.body?.durationSeconds) || 15);
+  const requestedDuration = Math.max(5, Math.min(30, rawDuration));
+  const languageName = String(req.body?.languageName || 'English').trim().slice(0, 40) || 'English';
+  const lipSyncMode = req.body?.lipSyncMode === 'tts_neural_lipsync' ? 'tts_neural_lipsync' : 'native_omni_av';
   const extensionPrompts = Array.isArray(req.body?.extensionPrompts)
     ? req.body.extensionPrompts.map((p) => String(p || '').trim().slice(0, 600)).filter(Boolean)
     : [];
 
-  const firstDuration = requestedDuration === 10 ? '10s' : '15s';
+  // Compute balanced <=15s Omni segments so e.g. 17s/18s dialogue NEVER stretches or truncates!
+  const segments = [];
+  if (requestedDuration <= 15) {
+    segments.push(requestedDuration);
+  } else {
+    let rem = requestedDuration;
+    while (rem > 15) {
+      const chunk = rem > 22 ? 12 : Math.ceil(rem / 2);
+      segments.push(chunk);
+      rem -= chunk;
+    }
+    if (rem > 0) segments.push(Math.max(4, rem));
+  }
+
+  const lipSyncDirective =
+    lipSyncMode === 'native_omni_av'
+      ? ` Perform all spoken dialogue natively in ${languageName} with 100% frame-accurate lip-sync, natural jaw and mouth articulation clearly visible on screen, zero awkward pauses, and rich cinematic quality.`
+      : ` Keep character mouth and facial framing crisp for ${languageName} neural lip-sync alignment.`;
+  const effectivePrompt = `${rawPrompt}${lipSyncDirective}`.slice(0, 1900);
+
   let tmpPath = null;
 
   try {
-    // Turn 1: Initial clip (10s or 15s) via official gemini-omni-1.2-flash Interactions API
+    // Turn 1: Initial native segment via official gemini-omni-1.2-flash Interactions API
     let interaction = await client.interactions.create({
       model: 'gemini-omni-1.2-flash',
-      input: [{ type: 'text', text: prompt }],
+      input: [{ type: 'text', text: effectivePrompt }],
       response_format: {
         type: 'video',
         delivery: 'uri',
         aspect_ratio: aspectRatio,
-        duration: firstDuration,
+        duration: `${segments[0]}s`,
         resolution,
       },
     });
@@ -2167,43 +2187,26 @@ app.post('/api/studio/video/generate', requireFirebaseAuth, async (req, res) => 
       throw new Error(interaction?.error?.message || 'Gemini Omni 1.2 Flash interaction failed.');
     }
 
-    // For 30s teasers, chain turn-by-turn extensions (+10s then +5s) via previous_interaction_id
-    if (requestedDuration === 30 && interaction.id) {
-      const ext1 =
-        extensionPrompts[0] ||
-        'Extend this video seamlessly by 10 seconds with sweeping cinematic camera movement and escalating audio.';
+    // Seamless zero-stretch turn-by-turn continuation for >15s clips (e.g., 17s, 20s, 30s)
+    for (let i = 1; i < segments.length; i++) {
+      if (!interaction?.id || interaction.status === 'failed') break;
+      const segSec = segments[i];
+      const extText =
+        extensionPrompts[i - 1] ||
+        `Continue this exact scene seamlessly for ${segSec} more seconds in ${languageName}, maintaining locked character identity, lighting, 100% accurate lip-sync, and zero dead pause.`;
       interaction = await client.interactions.create({
         model: 'gemini-omni-1.2-flash',
         previous_interaction_id: interaction.id,
-        input: [{ type: 'text', text: ext1 }],
+        input: [{ type: 'text', text: extText }],
         response_format: {
           type: 'video',
           delivery: 'uri',
           aspect_ratio: aspectRatio,
-          duration: '10s',
+          duration: `${segSec}s`,
           resolution,
         },
       });
       interaction = await waitForInteractionCompletion(client, interaction);
-
-      if (interaction && interaction.status !== 'failed' && interaction.id) {
-        const ext2 =
-          extensionPrompts[1] ||
-          'Extend seamlessly by 5 seconds into a majestic crescendo finale and clean cinematic fade-out.';
-        interaction = await client.interactions.create({
-          model: 'gemini-omni-1.2-flash',
-          previous_interaction_id: interaction.id,
-          input: [{ type: 'text', text: ext2 }],
-          response_format: {
-            type: 'video',
-            delivery: 'uri',
-            aspect_ratio: aspectRatio,
-            duration: '5s',
-            resolution,
-          },
-        });
-        interaction = await waitForInteractionCompletion(client, interaction);
-      }
     }
 
     const outVideo = interaction?.output_video;
@@ -2220,16 +2223,19 @@ app.post('/api/studio/video/generate', requireFirebaseAuth, async (req, res) => 
     }
 
     const safeSlug =
-      prompt
+      rawPrompt
         .toLowerCase()
         .replace(/[^a-z0-9]+/g, '_')
         .replace(/^_|_$/g, '')
-        .slice(0, 28) || 'personal_os_ai_teaser';
-    const fileName = `${safeSlug}_${requestedDuration}s.mp4`;
+        .slice(0, 24) || 'personal_os_ai_video';
+    const langSlug = languageName.toLowerCase().replace(/[^a-z0-9]+/g, '_').slice(0, 12) || 'en';
+    const fileName = `${safeSlug}_${langSlug}_${requestedDuration}s.mp4`;
 
     res.setHeader('Content-Type', 'video/mp4');
     res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
     res.setHeader('X-Video-Model', 'gemini-omni-1.2-flash');
+    res.setHeader('X-Video-Language', languageName);
+    res.setHeader('X-Video-Segments', segments.join('+'));
     if (interaction?.id) {
       res.setHeader('X-Interaction-Id', String(interaction.id));
     }
@@ -2383,6 +2389,9 @@ app.post('/api/studio/film/blueprint', requireFirebaseAuth, async (req, res) => 
     ? Number(req.body?.targetMinutes)
     : 30;
   const resolution = req.body?.resolution === '4k' ? '4k' : '1080p';
+  const languageCode = String(req.body?.languageCode || 'en-US').trim().slice(0, 20) || 'en-US';
+  const languageName = String(req.body?.languageName || 'English').trim().slice(0, 40) || 'English';
+  const lipSyncMode = req.body?.lipSyncMode === 'tts_neural_lipsync' ? 'tts_neural_lipsync' : 'native_omni_av';
   const client = resolveStudioGeminiClient(req);
 
   if (!client) {
@@ -2391,6 +2400,9 @@ app.post('/api/studio/film/blueprint', requireFirebaseAuth, async (req, res) => 
       note: 'Client deterministic Pixar 3D blueprint active (add a session Gemini key to expand with live LLM research).',
       targetMinutes,
       resolution,
+      languageCode,
+      languageName,
+      lipSyncMode,
     });
   }
 
@@ -2398,8 +2410,9 @@ app.post('/api/studio/film/blueprint', requireFirebaseAuth, async (req, res) => 
     const prompt = [
       'You are an Academy-Award-winning Pixar 3D Animated Feature Film Director & AI Production Architect.',
       `Design a complete, deeply researched 3-Act production bible for a ${targetMinutes}-minute (${resolution}) 3D Pixar-quality animated feature film based on: "${idea}".`,
+      `TARGET SPOKEN LANGUAGE: ${languageName} (${languageCode}). Write EVERY dialogue line natively in fluent, natural ${languageName} (using authentic native script where applicable) optimized for 100% accurate lip-sync articulation.`,
       'Provide 3–4 main characters with locked visual DNA prompts and Gemini 3.8 TTS voice names (choose from Charon, Kore, Fenrir, Puck, Aoede, Orus).',
-      'Provide 6 to 8 flagship keyframe shots spanning Acts 1, 2, and 3. Keep spoken dialogue tightly timed (~2.4 words/sec) so there are zero dead pauses at clip starts or ends.',
+      'Provide 6 to 8 flagship keyframe shots spanning Acts 1, 2, and 3. CRITICAL DURATION RULE: Every single shot’s spoken dialogue MUST fit strictly inside its durationSeconds (maximum 14 seconds of speech per shot, ~2.3 words/sec) so there is ZERO audio/video stretch and ZERO dead pauses at clip starts or ends! Split two-speaker conversations into clean shot-reverse-shot beats with clear facial/mouth visibility for 100% lip-sync.',
       'Mark 3–4 viral shots with shortClip: true and punchy shortHook captions for automatic 9:16 YouTube Shorts extraction.',
       'Write a strictly instrumental orchestral musicScorePrompt optimized for Lyria 4 (48 kHz stereo, zero vocals).',
     ].join('\n');
@@ -2414,7 +2427,14 @@ app.post('/api/studio/film/blueprint', requireFirebaseAuth, async (req, res) => 
       },
     });
     if (!interaction?.output_text) {
-      return res.status(200).json({ engineMode: 'atelier_architect', targetMinutes, resolution });
+      return res.status(200).json({
+        engineMode: 'atelier_architect',
+        targetMinutes,
+        resolution,
+        languageCode,
+        languageName,
+        lipSyncMode,
+      });
     }
     const parsed = JSON.parse(interaction.output_text);
     return res.status(200).json({
@@ -2423,11 +2443,21 @@ app.post('/api/studio/film/blueprint', requireFirebaseAuth, async (req, res) => 
       targetMinutes,
       resolution,
       aspectRatio: '16:9',
+      languageCode,
+      languageName,
+      lipSyncMode,
       engineMode: 'gemini',
     });
   } catch (err) {
     console.warn('Film blueprint Gemini fallback:', err.message);
-    return res.status(200).json({ engineMode: 'atelier_architect', targetMinutes, resolution });
+    return res.status(200).json({
+      engineMode: 'atelier_architect',
+      targetMinutes,
+      resolution,
+      languageCode,
+      languageName,
+      lipSyncMode,
+    });
   }
 });
 
@@ -2445,13 +2475,14 @@ app.post('/api/studio/film/tts', requireFirebaseAuth, async (req, res) => {
     });
   }
 
+  const languageName = String(req.body?.languageName || 'English').trim().slice(0, 40) || 'English';
   const speakersMap = req.body?.speakerVoices && typeof req.body.speakerVoices === 'object'
     ? req.body.speakerVoices
     : {};
   const validLines = lines
     .map((l) => ({
       speaker: String(l?.speaker || 'Narrator').trim().slice(0, 40),
-      style: String(l?.style || 'cinematic, clear, expressive').trim().slice(0, 120),
+      style: `Spoken fluently in ${languageName}; ${String(l?.style || 'cinematic, clear, expressive').trim()}`.slice(0, 160),
       text: String(l?.text || '').trim().slice(0, 500),
     }))
     .filter((l) => l.text.length > 0);

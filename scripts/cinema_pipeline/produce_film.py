@@ -1040,13 +1040,14 @@ def run_production_pipeline(
 
             if clean_wav.exists():
                 dlg_dur = probe_duration(clean_wav)
-                # Keep clip tightly matched to active dialogue (no dead pause at start/end!)
-                effective_dur = max(3.0, min(15.0, max(dlg_dur + 0.15, min(target_dur, dlg_dur + 0.45))))
+                # ZERO-STRETCH AUTO-ADJUST: match clip length to exact zero-pause speech duration
+                # (never clamp 17s speech to 15s — Stage 5 auto-chains seamless Omni segments when > 15s!)
+                effective_dur = max(4.0, round(dlg_dur + 0.35, 2))
                 shot_audio_entries.append({"start_sec": timeline_cursor, "dialogue_wav": clean_wav})
             else:
-                effective_dur = target_dur
+                effective_dur = max(4.0, target_dur)
         else:
-            effective_dur = target_dur
+            effective_dur = max(4.0, target_dur)
 
         shot_durations.append(effective_dur)
         timeline_cursor += effective_dur
@@ -1070,7 +1071,24 @@ def run_production_pipeline(
         if music.output_audio and music.output_audio.data:
             bgm_wav.write_bytes(base64.b64decode(music.output_audio.data))
 
-    # Stage 5 + 5B: Pixar 3D Clip Generation + Autonomous Closed-Loop Quality-Gate Critic
+    # Helper: compute seamless native <=15s Omni segments for any >15s dialogue (zero audio/video stretch!)
+    def compute_omni_segments(sec: float) -> list[int]:
+        total_int = max(4, int(math.ceil(sec)))
+        if total_int <= 15:
+            return [total_int]
+        segs: list[int] = []
+        rem = total_int
+        while rem > 15:
+            chunk = 12 if rem > 22 else int(math.ceil(rem / 2.0))
+            segs.append(chunk)
+            rem -= chunk
+        if rem > 0:
+            segs.append(max(4, rem))
+        return segs
+
+    # Stage 5 + 5B: Pixar 3D Clip Generation + 100% Lip-Sync + Closed-Loop Quality-Gate Critic
+    target_language = str(blueprint.get("languageName") or "English").strip()
+    lipsync_mode = str(blueprint.get("lipSyncMode") or "native_omni_av").strip()
     width, height = (3840, 2160) if resolution == "4k" else (1920, 1080)
     normalized_clips: list[Path] = []
     safe_retries = max(1, min(5, int(max_retries)))
@@ -1079,6 +1097,7 @@ def run_production_pipeline(
         raw_clip = clips_dir / f"shot_{idx:04d}.mp4"
         norm_clip = norm_dir / f"shot_{idx:04d}_norm.mp4"
         qc_log_path = qc_dir / f"shot_{idx:04d}_qc_history.json"
+        segments = compute_omni_segments(eff_dur)
 
         if not raw_clip.exists():
             ref_names = [c for c in shot.get("characters", []) if c in uploaded_char_uris][:6]
@@ -1087,11 +1106,27 @@ def run_production_pipeline(
                 if ref_names
                 else ""
             )
+            shot_lines = shot.get("dialogues", [])
+            if lipsync_mode == "native_omni_av" and shot_lines:
+                spoken_script = " ".join(
+                    f"{ln.get('speaker', 'Character')} speaks clearly in {target_language} ({ln.get('style', 'expressive')}): \"{ln.get('text', '')}\""
+                    for ln in shot_lines
+                    if str(ln.get("text", "")).strip()
+                )
+                audio_lipsync_directive = (
+                    f"100% frame-accurate native {target_language} lip-sync: keep the speaking character's face and mouth "
+                    f"clearly illuminated in front or 3/4 view with natural jaw, lip, and tongue articulation synchronized "
+                    f"precisely to every syllable of: {spoken_script}. Clean dry dialogue audio, no background music, no embedded text."
+                )
+            else:
+                audio_lipsync_directive = (
+                    f"Single cohesive cinematic shot timed for {target_language} dubbing with natural mouth/facial visibility "
+                    f"and expressive acting. No spoken dialogue audio, no on-screen text."
+                )
+
             current_prompt = (
-                f"{PIXAR_3D_STYLE_LOCK} {ref_note}{shot.get('visualPrompt', '')} "
-                f"Single cohesive cinematic shot. No spoken dialogue audio, no on-screen text."
+                f"{PIXAR_3D_STYLE_LOCK} {ref_note}{shot.get('visualPrompt', '')} {audio_lipsync_directive}"
             )
-            dur_int = max(3, min(15, int(math.ceil(eff_dur))))
 
             best_score = -1
             best_candidate: Path | None = None
@@ -1105,7 +1140,7 @@ def run_production_pipeline(
                 mode_label = "targeted edit (previous_interaction_id)" if use_targeted_edit else "full R2V render"
                 print(
                     f"[Stage 5] Shot {idx}/{len(shots)} • Round {attempt}/{safe_retries} "
-                    f"({dur_int}s @ {resolution} • {mode_label})..."
+                    f"({' + '.join(f'{s}s' for s in segments)} @ {resolution} • {target_language} • {mode_label})..."
                 )
 
                 if use_targeted_edit:
@@ -1117,7 +1152,7 @@ def run_production_pipeline(
                             "type": "video",
                             "delivery": "uri",
                             "aspect_ratio": "16:9",
-                            "duration": f"{dur_int}s",
+                            "duration": f"{segments[0]}s",
                             "resolution": resolution,
                         },
                     )
@@ -1134,7 +1169,7 @@ def run_production_pipeline(
                             "type": "video",
                             "delivery": "uri",
                             "aspect_ratio": "16:9",
-                            "duration": f"{dur_int}s",
+                            "duration": f"{segments[0]}s",
                             "resolution": resolution,
                         },
                     )
@@ -1142,6 +1177,30 @@ def run_production_pipeline(
                 while getattr(inter, "status", None) in ("in_progress", "queued"):
                     time.sleep(5)
                     inter = client_v1.interactions.get(inter.id)
+
+                # Seamlessly chain extension segments (>15s dialogues) via previous_interaction_id — ZERO stretch!
+                for ext_idx, ext_sec in enumerate(segments[1:], start=2):
+                    if not (inter and getattr(inter, "id", None) and getattr(inter, "status", None) != "failed"):
+                        break
+                    print(f"  [Auto-Extend] Chaining segment {ext_idx}/{len(segments)} (+{ext_sec}s) via previous_interaction_id (0% stretch)...")
+                    inter = client_v1.interactions.create(
+                        model="gemini-omni-1.2-flash",
+                        previous_interaction_id=inter.id,
+                        input=[{
+                            "type": "text",
+                            "text": f"Continue this exact Pixar 3D scene seamlessly for {ext_sec} more seconds in {target_language}, maintaining locked character identity, lighting, and 100% accurate lip-sync with zero pause or cut.",
+                        }],
+                        response_format={
+                            "type": "video",
+                            "delivery": "uri",
+                            "aspect_ratio": "16:9",
+                            "duration": f"{ext_sec}s",
+                            "resolution": resolution,
+                        },
+                    )
+                    while getattr(inter, "status", None) in ("in_progress", "queued"):
+                        time.sleep(5)
+                        inter = client_v1.interactions.get(inter.id)
 
                 if not (inter.output_video and inter.output_video.uri):
                     print(f"  [!] Round {attempt} returned no video URI; retrying...")
@@ -1151,7 +1210,9 @@ def run_production_pipeline(
                 last_interaction_id = getattr(inter, "id", None)
 
                 # Stage 5B: Objective FFmpeg Broadcast QC + Multimodal Pixar/VBench Critic
-                b_qc = audit_broadcast_signals_ffmpeg(candidate_path, expect_audio=False)
+                b_qc = audit_broadcast_signals_ffmpeg(
+                    candidate_path, expect_audio=(lipsync_mode == "native_omni_av" and bool(shot_lines))
+                )
                 report = critique_video_multimodal_gemini(
                     client_v1,
                     candidate_path,
@@ -1189,6 +1250,9 @@ def run_production_pipeline(
                 json.dumps(
                     {
                         "shotNumber": idx,
+                        "language": target_language,
+                        "lipSyncMode": lipsync_mode,
+                        "omniSegments": segments,
                         "bestScore": best_score,
                         "passThreshold": quality_gate,
                         "roundsExecuted": len(qc_history),
@@ -1200,6 +1264,28 @@ def run_production_pipeline(
             )
 
         if raw_clip.exists():
+            # When using Native Omni Audio-Visual Lip-Sync, extract the synchronized native dialogue stem
+            # directly from the generated MP4 so lips & voice remain 100% locked when mixing ducked Lyria BGM!
+            if lipsync_mode == "native_omni_av" and shot.get("dialogues"):
+                native_voice_wav = dlg_dir / f"shot_{idx:04d}_native_lipsync.wav"
+                run_cmd(
+                    [
+                        "ffmpeg",
+                        "-y",
+                        "-i",
+                        str(raw_clip),
+                        "-vn",
+                        "-af",
+                        "highpass=f=75,aresample=48000,aformat=channel_layouts=stereo,loudnorm=I=-16:TP=-1.5:LRA=11",
+                        "-c:a",
+                        "pcm_s16le",
+                        str(native_voice_wav),
+                    ],
+                    f"extract native lip-synced audio {raw_clip.name}",
+                )
+                for entry in shot_audio_entries:
+                    if entry.get("dialogue_wav") == (dlg_dir / f"shot_{idx:04d}_clean.wav"):
+                        entry["dialogue_wav"] = native_voice_wav
             normalize_clip_silent(raw_clip, norm_clip, eff_dur, width, height, 24)
             normalized_clips.append(norm_clip)
 
@@ -1229,13 +1315,13 @@ def run_production_pipeline(
         cursor += eff_dur
 
     print(
-        f"Production complete! Master Movie: {master_movie} ({total_duration:.1f}s), "
+        f"Production complete ({target_language}, {lipsync_mode})! Master Movie: {master_movie} ({total_duration:.1f}s), "
         f"Master Broadcast QC: {master_qc['broadcastScore']}/100, Shorts: {short_idx}"
     )
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Personal OS 30-Min Pixar 3D Film Pipeline + Studio Quality Gate")
+    parser = argparse.ArgumentParser(description="Personal OS 30-Min Pixar 3D Film Pipeline + 100% Lip-Sync + Studio Quality Gate")
     parser.add_argument("--blueprint", type=Path, help="Path to film_blueprint.json exported from Cinema Studio")
     parser.add_argument("--out", type=Path, default=Path("./cinema_render"), help="Output project directory")
     parser.add_argument("--resolution", choices=["720p", "1080p", "4k"], default="1080p")
@@ -1258,6 +1344,18 @@ def main() -> None:
         default="gemini-helium",
         help="Multimodal critic model (gemini-helium or gemini-4-neon)",
     )
+    parser.add_argument(
+        "--language",
+        type=str,
+        default=None,
+        help="Override target language (e.g. Hindi, Gujarati, Spanish, Japanese, Arabic)",
+    )
+    parser.add_argument(
+        "--lipsync-mode",
+        choices=["native_omni_av", "tts_neural_lipsync"],
+        default=None,
+        help="100% lip-sync mode: native_omni_av (unified audio-visual generation) or tts_neural_lipsync",
+    )
     parser.add_argument("--demo-verify", action="store_true", help="Run $0 offline FFmpeg zero-pause, ducking & QC proof")
     args = parser.parse_args()
 
@@ -1266,8 +1364,23 @@ def main() -> None:
         return
     if not args.blueprint or not args.blueprint.exists():
         raise SystemExit("Pass --blueprint path/to/film_blueprint.json (or --demo-verify for offline test).")
+
+    # Apply CLI overrides onto blueprint copy in memory if provided
+    if args.language or args.lipsync_mode:
+        bp = json.loads(args.blueprint.read_text(encoding="utf-8"))
+        if args.language:
+            bp["languageName"] = args.language
+        if args.lipsync_mode:
+            bp["lipSyncMode"] = args.lipsync_mode
+        tmp_bp = args.out / "_effective_blueprint.json"
+        args.out.mkdir(parents=True, exist_ok=True)
+        tmp_bp.write_text(json.dumps(bp, indent=2), encoding="utf-8")
+        bp_to_run = tmp_bp
+    else:
+        bp_to_run = args.blueprint
+
     run_production_pipeline(
-        args.blueprint,
+        bp_to_run,
         args.out,
         args.resolution,
         args.max_shots,

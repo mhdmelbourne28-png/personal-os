@@ -18,7 +18,7 @@ declare global {
               error_description?: string;
             }) => void;
             error_callback?: (err: { type: string; message?: string }) => void;
-          }) => { requestAccessToken: (cfg?: { prompt?: string }) => void };
+          }) => { requestAccessToken: (cfg?: { prompt?: string; hint?: string }) => void };
           revoke: (token: string, done?: () => void) => void;
         };
       };
@@ -60,7 +60,7 @@ interface SlotTokenEntry {
  */
 const slotTokens = new Map<AccountSlot, SlotTokenEntry>();
 
-let tokenClient: { requestAccessToken: (cfg?: { prompt?: string }) => void } | null = null;
+let tokenClient: { requestAccessToken: (cfg?: { prompt?: string; hint?: string }) => void } | null = null;
 let authInitialized = false;
 let activeSlotRequest: AccountSlot | null = null;
 let inFlightRequest: Promise<{ token: string; email?: string }> | null = null;
@@ -97,6 +97,12 @@ export function getSlotEmail(slot: AccountSlot): string | undefined {
 export function hasValidSlotToken(slot: AccountSlot): boolean {
   const entry = slotTokens.get(slot);
   return Boolean(entry && entry.token && Date.now() < entry.expiryTime);
+}
+
+export function getSlotTokenRemainingSeconds(slot: AccountSlot): number {
+  const entry = slotTokens.get(slot);
+  if (!entry || !entry.token) return 0;
+  return Math.max(0, Math.floor((entry.expiryTime - Date.now()) / 1000));
 }
 
 export function clearSlotAccessToken(slot: AccountSlot): void {
@@ -159,7 +165,12 @@ export function initGoogleAuth(clientId = resolveClientId()): void {
 
 export async function getSlotAccessToken(
   slot: AccountSlot,
-  options: { interactive?: boolean; prompt?: string; forceAccountPicker?: boolean } = { interactive: true }
+  options: {
+    interactive?: boolean;
+    prompt?: string;
+    forceAccountPicker?: boolean;
+    loginHint?: string;
+  } = { interactive: true }
 ): Promise<string> {
   if (!options.forceAccountPicker && hasValidSlotToken(slot)) {
     return slotTokens.get(slot)!.token;
@@ -206,7 +217,12 @@ export async function getSlotAccessToken(
           : options.forceAccountPicker
             ? 'select_account'
             : '';
-      client.requestAccessToken(promptValue ? { prompt: promptValue } : {});
+      const cfg: { prompt?: string; hint?: string } = {};
+      if (promptValue) cfg.prompt = promptValue;
+      if (options.loginHint && !options.forceAccountPicker) {
+        cfg.hint = options.loginHint;
+      }
+      client.requestAccessToken(cfg);
     } catch (err) {
       window.clearTimeout(tid);
       pendingResolve = pendingReject = inFlightRequest = null;

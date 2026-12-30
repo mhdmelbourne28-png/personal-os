@@ -11,6 +11,7 @@ import {
   ExternalLink,
   Film,
   Gauge,
+  Globe,
   KeyRound,
   Mic,
   Music,
@@ -44,15 +45,20 @@ import {
   GEMINI_TTS_VOICES,
   LiveDuckingPreviewPlayer,
   QUALITY_DIMENSION_META,
+  SUPPORTED_VIDEO_LANGUAGES,
   VIDEO_QC_PLATFORM_BENCHMARKS,
   analyzeDialogueTiming,
+  autoFitShotsTiming,
   buildLocalFilmBlueprint,
   computeProductionEstimate,
+  resolveLanguageOption,
   type CinemaPreset,
+  type DurationAdjustMode,
   type FeatureFilmBlueprint,
   type FilmResolution,
   type FilmShot,
   type FilmTargetMinutes,
+  type LipSyncMode,
   type QualityLoopResult,
   type VideoQualityReport,
 } from '../services/cinemaPipeline';
@@ -67,20 +73,26 @@ interface VideoStudioHubProps {
   onGenerateNativeAiVideo: (params: {
     prompt: string;
     aspectRatio: VideoAspectRatio;
-    durationSeconds: VideoDurationSeconds;
+    durationSeconds: number;
     resolution: VideoResolution;
     extensionPrompts: string[];
+    languageName?: string;
+    lipSyncMode?: LipSyncMode;
     geminiApiKey?: string;
   }) => Promise<{ blob: Blob; fileName: string; model: string; interactionId?: string }>;
   onFetchFilmBlueprint: (params: {
     idea: string;
     targetMinutes: FilmTargetMinutes;
     resolution: FilmResolution;
+    languageCode?: string;
+    languageName?: string;
+    lipSyncMode?: LipSyncMode;
     geminiApiKey?: string;
   }) => Promise<Partial<FeatureFilmBlueprint> | null>;
   onSynthesizeFilmTts: (params: {
     lines: Array<{ speaker: string; style: string; text: string }>;
     speakerVoices: Record<string, string>;
+    languageName?: string;
     geminiApiKey?: string;
   }) => Promise<Blob>;
   onComposeFilmScore: (params: {
@@ -133,10 +145,26 @@ export function VideoStudioHub({
   const [filmIdea, setFilmIdea] = useState(CINEMA_PRESETS[0].idea);
   const [targetMinutes, setTargetMinutes] = useState<FilmTargetMinutes>(30);
   const [filmResolution, setFilmResolution] = useState<FilmResolution>('4k');
+  const [selectedLangCode, setSelectedLangCode] = useState<string>('en-US');
+  const [customLanguageName, setCustomLanguageName] = useState<string>('');
+  const [lipSyncMode, setLipSyncMode] = useState<LipSyncMode>('native_omni_av');
+  const [durationAdjustMode, setDurationAdjustMode] = useState<DurationAdjustMode>('auto_split_cuts');
   const [blueprint, setBlueprint] = useState<FeatureFilmBlueprint>(() =>
-    buildLocalFilmBlueprint(CINEMA_PRESETS[0].idea, 30, '4k')
+    buildLocalFilmBlueprint(CINEMA_PRESETS[0].idea, 30, '4k', {
+      languageCode: 'en-US',
+      languageName: 'English',
+      lipSyncMode: 'native_omni_av',
+      durationAdjustMode: 'auto_split_cuts',
+    })
   );
   const [architectingFilm, setArchitectingFilm] = useState(false);
+
+  const activeLanguage = useMemo(() => {
+    if (selectedLangCode === 'custom') {
+      return resolveLanguageOption(customLanguageName || 'English');
+    }
+    return resolveLanguageOption(selectedLangCode);
+  }, [selectedLangCode, customLanguageName]);
 
   // Live $0 Audio Ducking Preview Player
   const duckPlayerRef = useRef<LiveDuckingPreviewPlayer | null>(null);
@@ -242,31 +270,103 @@ export function VideoStudioHub({
     setFilmIdea(preset.idea);
     setTargetMinutes(preset.targetMinutes);
     setFilmResolution(preset.resolution);
-    setBlueprint(buildLocalFilmBlueprint(preset.idea, preset.targetMinutes, preset.resolution));
+    setBlueprint(
+      buildLocalFilmBlueprint(preset.idea, preset.targetMinutes, preset.resolution, {
+        languageCode: activeLanguage.code,
+        languageName: activeLanguage.name,
+        lipSyncMode,
+        durationAdjustMode,
+      })
+    );
+  }
+
+  function handleAutoFitAllShots(overrideMode?: DurationAdjustMode) {
+    const modeToUse = overrideMode || (durationAdjustMode === 'manual' ? 'auto_split_cuts' : durationAdjustMode);
+    setBlueprint((prev) => {
+      const fitted = autoFitShotsTiming(prev.shots, modeToUse, activeLanguage.code);
+      return {
+        ...prev,
+        languageCode: activeLanguage.code,
+        languageName: activeLanguage.name,
+        lipSyncMode,
+        durationAdjustMode: modeToUse,
+        shots: fitted,
+      };
+    });
+    onNotify(
+      modeToUse === 'auto_split_cuts'
+        ? `Auto-fitted all shots for ${activeLanguage.name} via Pixar shot-reverse-shot splits (<=15s per clip, 0% audio/video stretch).`
+        : `Auto-fitted all shots for ${activeLanguage.name} via seamless Omni chained segments (0% audio/video stretch).`
+    );
+  }
+
+  function handleAutoFitSingleShot(shotId: string) {
+    const modeToUse: DurationAdjustMode =
+      durationAdjustMode === 'manual' ? 'auto_split_cuts' : durationAdjustMode;
+    setBlueprint((prev) => {
+      const nextShots: FilmShot[] = [];
+      for (const s of prev.shots) {
+        if (s.id === shotId) {
+          nextShots.push(...autoFitShotsTiming([s], modeToUse, activeLanguage.code));
+        } else {
+          nextShots.push(s);
+        }
+      }
+      return {
+        ...prev,
+        shots: nextShots.map((s, idx) => ({ ...s, shotNumber: idx + 1 })),
+      };
+    });
+    onNotify('Adjusted clip duration automatically to match exact spoken dialogue length (0% stretch).');
   }
 
   async function handleArchitectFilmBlueprint() {
     if (!filmIdea.trim() || architectingFilm) return;
     setArchitectingFilm(true);
-    const localBase = buildLocalFilmBlueprint(filmIdea.trim(), targetMinutes, filmResolution);
+    const localBase = buildLocalFilmBlueprint(filmIdea.trim(), targetMinutes, filmResolution, {
+      languageCode: activeLanguage.code,
+      languageName: activeLanguage.name,
+      lipSyncMode,
+      durationAdjustMode,
+    });
     try {
       const serverData = await onFetchFilmBlueprint({
         idea: filmIdea.trim(),
         targetMinutes,
         resolution: filmResolution,
+        languageCode: activeLanguage.code,
+        languageName: activeLanguage.name,
+        lipSyncMode,
         geminiApiKey: sessionGeminiKey.trim() || undefined,
       });
-      if (serverData && serverData.engineMode === 'gemini' && Array.isArray(serverData.shots) && serverData.shots.length > 0) {
-        const mergedChars = Array.isArray(serverData.characters) && serverData.characters.length > 0
-          ? serverData.characters
-          : localBase.characters;
-        const mergedShorts = Array.isArray(serverData.shortsPlan) && serverData.shortsPlan.length > 0
-          ? serverData.shortsPlan.map((s) => ({ ...s, aspectRatio: '9:16' as const }))
-          : localBase.shortsPlan;
+      if (
+        serverData &&
+        serverData.engineMode === 'gemini' &&
+        Array.isArray(serverData.shots) &&
+        serverData.shots.length > 0
+      ) {
+        const mergedChars =
+          Array.isArray(serverData.characters) && serverData.characters.length > 0
+            ? serverData.characters
+            : localBase.characters;
+        const mergedShorts =
+          Array.isArray(serverData.shortsPlan) && serverData.shortsPlan.length > 0
+            ? serverData.shortsPlan.map((s) => ({ ...s, aspectRatio: '9:16' as const }))
+            : localBase.shortsPlan;
+        const fittedShots = autoFitShotsTiming(
+          serverData.shots,
+          durationAdjustMode,
+          activeLanguage.code
+        );
         setBlueprint({
           ...localBase,
           ...serverData,
+          languageCode: activeLanguage.code,
+          languageName: activeLanguage.name,
+          lipSyncMode,
+          durationAdjustMode,
           characters: mergedChars,
+          shots: fittedShots,
           shortsPlan: mergedShorts,
           engineMode: 'gemini',
           productionEstimate: computeProductionEstimate(
@@ -276,14 +376,18 @@ export function VideoStudioHub({
             mergedShorts.length
           ),
         });
-        onNotify(`Architected ${targetMinutes}-minute 3D film blueprint via Gemini with ${serverData.shots.length} flagship shots.`);
+        onNotify(
+          `Architected ${targetMinutes}-minute ${activeLanguage.name} 3D film blueprint via Gemini (${fittedShots.length} zero-stretch shots).`
+        );
       } else {
         setBlueprint(localBase);
-        onNotify(`Architected ${targetMinutes}-minute 3D Pixar feature blueprint (${localBase.productionEstimate.totalShots} projected shots).`);
+        onNotify(
+          `Architected ${targetMinutes}-minute ${activeLanguage.name} 3D Pixar blueprint (${localBase.productionEstimate.totalShots} projected shots, 0% stretch).`
+        );
       }
     } catch {
       setBlueprint(localBase);
-      onNotify(`Prepared ${targetMinutes}-minute 3D film production blueprint locally.`);
+      onNotify(`Prepared ${targetMinutes}-minute ${activeLanguage.name} 3D film blueprint locally.`);
     } finally {
       setArchitectingFilm(false);
     }
@@ -311,7 +415,16 @@ export function VideoStudioHub({
         const dialogues = s.dialogues.map((d, idx) =>
           idx === lineIndex ? { ...d, text: nextText } : d
         );
-        return { ...s, dialogues };
+        const updatedShot: FilmShot = { ...s, dialogues };
+        if (durationAdjustMode !== 'manual') {
+          const timing = analyzeDialogueTiming(updatedShot, activeLanguage.code);
+          return {
+            ...updatedShot,
+            durationSeconds: timing.recommendedClipSeconds,
+            omniSegments: timing.omniSegments,
+          };
+        }
+        return updatedShot;
       }),
     }));
   }
@@ -325,7 +438,8 @@ export function VideoStudioHub({
         shotNumber: nextNum,
         act: nextNum <= 2 ? 1 : nextNum <= 4 ? 2 : 3,
         title: `Scene ${nextNum} — New Cinematic Beat`,
-        durationSeconds: 12,
+        durationSeconds: 7,
+        omniSegments: [7],
         characters: [defaultChar],
         cameraDirection: 'Slow 50mm theatrical dolly push with warm rim light',
         visualPrompt: `Pixar-quality 3D animated scene continuing ${prev.title} with ${defaultChar} in expressive golden lighting.`,
@@ -353,7 +467,14 @@ export function VideoStudioHub({
   }
 
   function handleExportBlueprintJson() {
-    const json = JSON.stringify(blueprint, null, 2);
+    const payload: FeatureFilmBlueprint = {
+      ...blueprint,
+      languageCode: activeLanguage.code,
+      languageName: activeLanguage.name,
+      lipSyncMode,
+      durationAdjustMode,
+    };
+    const json = JSON.stringify(payload, null, 2);
     const blob = new Blob([json], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -363,7 +484,9 @@ export function VideoStudioHub({
     a.click();
     a.remove();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-    onNotify(`Exported ${blueprint.id}_blueprint.json — run with produce_film.py to render the full ${blueprint.targetMinutes}-min feature.`);
+    onNotify(
+      `Exported ${blueprint.id}_blueprint.json (${activeLanguage.name}, ${lipSyncMode}) — run with produce_film.py to render the full ${blueprint.targetMinutes}-min feature.`
+    );
   }
 
   async function handleToggleDuckDemo() {
@@ -396,6 +519,7 @@ export function VideoStudioHub({
       const wavBlob = await onSynthesizeFilmTts({
         lines: shot.dialogues,
         speakerVoices,
+        languageName: activeLanguage.name,
         geminiApiKey: sessionGeminiKey.trim() || undefined,
       });
       const url = URL.createObjectURL(wavBlob);
@@ -403,7 +527,9 @@ export function VideoStudioHub({
         if (prev) URL.revokeObjectURL(prev);
         return url;
       });
-      onNotify(`Synthesized Shot ${shot.shotNumber} studio dialogue stem via gemini-3.8-flash-tts.`);
+      onNotify(
+        `Synthesized Shot ${shot.shotNumber} ${activeLanguage.name} dialogue stem via gemini-3.8-flash-tts.`
+      );
     } catch (err) {
       onNotify(err instanceof Error ? err.message : String(err), true);
     } finally {
@@ -486,7 +612,7 @@ export function VideoStudioHub({
         return rendered;
       });
       onNotify(
-        `Rendered ${rendered.durationSeconds}s ${activeBoard.aspectRatio} teaser (${(rendered.blob.size / (1024 * 1024)).toFixed(1)} MB).`
+        `Rendered ${rendered.durationSeconds}s ${activeBoard.aspectRatio} teaser (${(rendered.blob.size / (1024 * 1024)).toFixed(1)} MB) — Download ready at the top of Cinema Atelier.`
       );
     } catch (err) {
       onNotify(err instanceof Error ? err.message : String(err), true);
@@ -495,17 +621,57 @@ export function VideoStudioHub({
     }
   }
 
-  async function handleGenerateNativeOmniVideo(overridePrompt?: string) {
+  async function handleGenerateNativeOmniVideo(overrideTarget?: FilmShot | string) {
     if (generatingNative) return;
-    const promptToUse = overridePrompt || storyboard.combinedOmniPrompt;
+    const isShotObj = Boolean(
+      overrideTarget && typeof overrideTarget === 'object' && 'visualPrompt' in overrideTarget
+    );
+    const shotObj = isShotObj ? (overrideTarget as FilmShot) : null;
+
+    let promptToUse = storyboard.combinedOmniPrompt;
+    let targetDur: number = durationSeconds;
+    let targetAspect: VideoAspectRatio = aspectRatio;
+    let targetRes: VideoResolution = resolution;
+    let extPrompts: string[] = storyboard.extensionPrompts;
+
+    if (shotObj) {
+      const timing = analyzeDialogueTiming(shotObj, activeLanguage.code);
+      targetDur = Math.max(
+        5,
+        Math.min(
+          30,
+          durationAdjustMode === 'manual' ? shotObj.durationSeconds : timing.recommendedClipSeconds
+        )
+      );
+      targetAspect = '16:9';
+      targetRes = filmResolution === '4k' ? '1080p' : '720p';
+      extPrompts = [];
+      const spokenLines = shotObj.dialogues
+        .filter((d) => d.text.trim())
+        .map((d) => `${d.speaker} (${d.style}) speaks in ${activeLanguage.name}: "${d.text.trim()}"`)
+        .join(' ');
+      const lipDirective = spokenLines
+        ? `SPOKEN DIALOGUE IN ${activeLanguage.name.toUpperCase()} (100% accurate frame-locked lip-sync, natural jaw/tongue/phoneme articulation, clear 3/4 face visibility, zero silent pauses at clip start/end, subtle background music ducking under speech): ${spokenLines}`
+        : `Pure cinematic visual swell with orchestral music in ${activeLanguage.name} production style, zero dead air.`;
+      promptToUse = `${blueprint.styleLock} ${shotObj.visualPrompt} Camera: ${shotObj.cameraDirection}. ${lipDirective}`;
+    } else if (typeof overrideTarget === 'string') {
+      promptToUse = overrideTarget;
+      targetDur = 15;
+      targetAspect = '16:9';
+      targetRes = filmResolution === '4k' ? '1080p' : '720p';
+      extPrompts = [];
+    }
+
     setGeneratingNative(true);
     try {
       const result = await onGenerateNativeAiVideo({
         prompt: promptToUse,
-        aspectRatio: overridePrompt ? '16:9' : aspectRatio,
-        durationSeconds: overridePrompt ? 15 : durationSeconds,
-        resolution: overridePrompt ? (filmResolution === '4k' ? '1080p' : '720p') : resolution,
-        extensionPrompts: overridePrompt ? [] : storyboard.extensionPrompts,
+        aspectRatio: targetAspect,
+        durationSeconds: targetDur,
+        resolution: targetRes,
+        extensionPrompts: extPrompts,
+        languageName: activeLanguage.name,
+        lipSyncMode,
         geminiApiKey: sessionGeminiKey.trim() || undefined,
       });
       const objectUrl = URL.createObjectURL(result.blob);
@@ -516,9 +682,11 @@ export function VideoStudioHub({
       setNativeVideoBlob(result.blob);
       setNativeFileName(result.fileName);
       setNativeMetaLabel(
-        `${result.model} • ${overridePrompt ? 15 : durationSeconds}s • ${overridePrompt ? '16:9' : aspectRatio}`
+        `${result.model} • ${targetDur}s (${targetDur > 15 ? 'Auto-Chained 0% Stretch' : 'Native Fit'}) • ${activeLanguage.name} 100% Lip-Sync • ${targetAspect}`
       );
-      onNotify(`Generated native AI MP4 via ${result.model} — ready to download or upload to YouTube.`);
+      onNotify(
+        `Generated ${targetDur}s ${activeLanguage.name} MP4 via ${result.model} — Watch & Download pinned right at the top of Cinema Atelier!`
+      );
     } catch (err) {
       onNotify(err instanceof Error ? err.message : String(err), true);
     } finally {
@@ -556,7 +724,7 @@ export function VideoStudioHub({
       const promptToAudit =
         qualityTarget === 'lord_shiva_featured'
           ? 'Lord Shiva 30-second cinematic Mount Kailash teaser: blue-lit sacred Himalayan summit, glowing Trishul, deep Dhyana meditation, cosmic Tandava awakening with orchestral drone and smooth fades.'
-          : `${blueprint.styleLock} ${pilotShot ? pilotShot.visualPrompt : filmIdea}`;
+          : `${blueprint.styleLock} ${pilotShot ? pilotShot.visualPrompt : filmIdea} Spoken language: ${activeLanguage.name} with 100% accurate lip-sync.`;
 
       const report = await onEvaluateVideoQuality({
         target: qualityTarget === 'lord_shiva_featured' ? 'lord_shiva_featured' : 'custom_prompt',
@@ -601,7 +769,7 @@ export function VideoStudioHub({
       const pilotShot = blueprint.shots[0];
       const basePrompt =
         qualityReport?.enhancedPrompt ||
-        `${blueprint.styleLock} ${pilotShot ? pilotShot.visualPrompt : filmIdea}`;
+        `${blueprint.styleLock} ${pilotShot ? pilotShot.visualPrompt : filmIdea} Spoken language: ${activeLanguage.name} with 100% accurate lip-sync.`;
       const result = await onRunQualityEnhanceLoop({
         prompt: basePrompt,
         aspectRatio: '16:9',
@@ -619,7 +787,7 @@ export function VideoStudioHub({
       setEnhanceLoopResult(result);
       onNotify(
         result.passed
-          ? `Autonomous Quality Loop CERTIFIED (${result.bestScore}/100 in ${result.roundsExecuted} round${result.roundsExecuted > 1 ? 's' : ''}) — ready for YouTube!`
+          ? `Autonomous Quality Loop CERTIFIED (${result.bestScore}/100 in ${result.roundsExecuted} round${result.roundsExecuted > 1 ? 's' : ''}) — Download pinned at the top!`
           : `Completed ${result.roundsExecuted} rounds (Best score retained: ${result.bestScore}/100 via Pre-Post Rollback Guard).`
       );
     } catch (err) {
@@ -629,7 +797,7 @@ export function VideoStudioHub({
     }
   }
 
-  const cliProductionCommand = `export GEMINI_API_KEY="YOUR_KEY" && python3 scripts/cinema_pipeline/produce_film.py --blueprint ${blueprint.id}_blueprint.json --resolution ${blueprint.resolution} --quality-gate ${qualityThreshold} --max-retries ${maxQualityRounds} --out ./renders/${blueprint.id}`;
+  const cliProductionCommand = `export GEMINI_API_KEY="YOUR_KEY" && python3 scripts/cinema_pipeline/produce_film.py --blueprint ${blueprint.id}_blueprint.json --language "${activeLanguage.name}" --lipsync-mode ${lipSyncMode} --resolution ${blueprint.resolution} --quality-gate ${qualityThreshold} --max-retries ${maxQualityRounds} --out ./renders/${blueprint.id}`;
   const allFlowPromptsText = storyboard.scenes
     .map((s) => `[Scene ${s.index} | ${s.timeWindow} | ${s.headline}]\n${s.flowPrompt}`)
     .join('\n\n');
@@ -771,16 +939,123 @@ export function VideoStudioHub({
               </div>
             </div>
 
+            {/* Multi-Language 100% Lip-Sync & Zero-Stretch Duration Controls */}
+            <div className="grid gap-4 border-t border-white/[0.07] pt-4 md:grid-cols-12">
+              <div className="space-y-1.5 md:col-span-4">
+                <label
+                  htmlFor="film-language"
+                  className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-300"
+                >
+                  <Globe className="h-3.5 w-3.5 text-[#d8a84e]" aria-hidden="true" />
+                  <span>Spoken Language (24+ &amp; Custom)</span>
+                </label>
+                <select
+                  id="film-language"
+                  value={selectedLangCode}
+                  onChange={(e) => {
+                    const nextCode = e.target.value;
+                    setSelectedLangCode(nextCode);
+                    if (nextCode !== 'custom') {
+                      const opt = resolveLanguageOption(nextCode);
+                      setBlueprint((prev) => ({
+                        ...prev,
+                        languageCode: opt.code,
+                        languageName: opt.name,
+                        shots: autoFitShotsTiming(prev.shots, durationAdjustMode, opt.code),
+                      }));
+                    }
+                  }}
+                  className="w-full rounded-xl border border-white/[0.1] bg-[#0e0e11] px-3 py-2 text-xs text-slate-100"
+                >
+                  {SUPPORTED_VIDEO_LANGUAGES.map((lang) => (
+                    <option key={lang.code} value={lang.code}>
+                      {lang.nativeLabel}
+                    </option>
+                  ))}
+                  <option value="custom">Other / Custom Language...</option>
+                </select>
+                {selectedLangCode === 'custom' && (
+                  <input
+                    type="text"
+                    value={customLanguageName}
+                    onChange={(e) => setCustomLanguageName(e.target.value)}
+                    placeholder="Type any language (e.g. Malayalam, Nepali, Swahili)"
+                    aria-label="Custom spoken language name"
+                    className="mt-1.5 w-full rounded-xl border border-[#d8a84e]/40 bg-[#0e0e11] px-3 py-1.5 text-xs text-slate-100 placeholder-slate-500 focus:border-[#d8a84e] focus:outline-none"
+                  />
+                )}
+              </div>
+
+              <div className="space-y-1.5 md:col-span-4">
+                <label htmlFor="film-lipsync" className="text-xs font-medium text-slate-300">
+                  100% Lip-Sync Engine
+                </label>
+                <select
+                  id="film-lipsync"
+                  value={lipSyncMode}
+                  onChange={(e) => {
+                    const nextMode = e.target.value as LipSyncMode;
+                    setLipSyncMode(nextMode);
+                    setBlueprint((prev) => ({ ...prev, lipSyncMode: nextMode }));
+                  }}
+                  className="w-full rounded-xl border border-white/[0.1] bg-[#0e0e11] px-3 py-2 text-xs text-slate-100"
+                >
+                  <option value="native_omni_av">
+                    Native Unified Audio-Visual Lip-Sync (Gemini Omni 1.2 — Zero Drift)
+                  </option>
+                  <option value="tts_neural_lipsync">
+                    Studio Multi-Speaker TTS + Neural Lip-Sync Lock (Gemini 3.8 + MuseTalk)
+                  </option>
+                </select>
+                <p className="text-[11px] text-slate-500">
+                  {lipSyncMode === 'native_omni_av'
+                    ? `Generates ${activeLanguage.name} speech & mouth visemes jointly inside one video pass.`
+                    : `Casts locked ${activeLanguage.name} voices first, strips pauses, then locks lip frames.`}
+                </p>
+              </div>
+
+              <div className="space-y-1.5 md:col-span-4">
+                <label htmlFor="film-duration-adjust" className="text-xs font-medium text-slate-300">
+                  Auto-Adjust Clip &amp; Audio Length (0% Stretch)
+                </label>
+                <select
+                  id="film-duration-adjust"
+                  value={durationAdjustMode}
+                  onChange={(e) => {
+                    const nextMode = e.target.value as DurationAdjustMode;
+                    setDurationAdjustMode(nextMode);
+                    if (nextMode !== 'manual') {
+                      handleAutoFitAllShots(nextMode);
+                    } else {
+                      setBlueprint((prev) => ({ ...prev, durationAdjustMode: 'manual' }));
+                    }
+                  }}
+                  className="w-full rounded-xl border border-white/[0.1] bg-[#0e0e11] px-3 py-2 text-xs text-slate-100"
+                >
+                  <option value="auto_split_cuts">
+                    Auto-Split Overflow Into Pixar Reverse Cuts (&le;15s — Best Lip-Sync)
+                  </option>
+                  <option value="auto_extend_chain">
+                    Auto-Extend Clip via Seamless Omni Chaining (e.g. 10s + 8s = 18s)
+                  </option>
+                  <option value="manual">Manual Shot Durations (Show Warnings Only)</option>
+                </select>
+                <p className="text-[11px] text-slate-500">
+                  Never time-stretches voices or slows frames when dialogue exceeds 15s.
+                </p>
+              </div>
+            </div>
+
             <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.07] pt-4">
               <div className="atelier-mono flex flex-wrap gap-x-5 gap-y-1 text-xs text-slate-400">
                 <span>
                   <strong className="text-slate-100">{blueprint.productionEstimate.totalShots}</strong> projected shots
                 </span>
                 <span>
-                  <strong className="text-slate-100">{blueprint.characters.length}</strong> cast locks
+                  <strong className="text-slate-100">{activeLanguage.name}</strong> lip-sync
                 </span>
                 <span>
-                  <strong className="text-slate-100">{blueprint.productionEstimate.scoreTracksCount}</strong> Lyria 4 stems
+                  <strong className="text-slate-100">{blueprint.characters.length}</strong> cast locks
                 </span>
                 <span>
                   Est. API spend: <strong className="text-[#d8a84e]">{blueprint.productionEstimate.estBudgetRangeUsd}</strong>
@@ -809,7 +1084,118 @@ export function VideoStudioHub({
             </div>
           </section>
 
-          {/* 4-Stage Pipeline Sub-Navigation */}
+          {/* PINNED GENERATED VIDEO & DOWNLOAD DECK (Always visible across every Cinema tab!) */}
+          {nativeVideoUrl && nativeVideoBlob ? (
+            <section
+              aria-label="Latest generated video ready for download"
+              className="atelier-surface space-y-3.5 rounded-2xl border border-[#d8a84e]/45 p-5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-[#d8a84e]">
+                    Generated Video Ready to Download
+                  </p>
+                  <h3 className="text-base font-semibold text-slate-100">{nativeFileName}</h3>
+                  <p className="text-xs text-slate-400">{nativeMetaLabel}</p>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <a
+                    href={nativeVideoUrl}
+                    download={nativeFileName}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-[#d8a84e] px-4 py-2 text-xs font-semibold text-[#0a0a0c] transition hover:bg-[#e5bc6c]"
+                  >
+                    <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Download Generated MP4</span>
+                  </a>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleShareMobileVideo(nativeVideoBlob, nativeFileName, blueprint.title)
+                    }
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-white/[0.14] bg-white/[0.04] px-3.5 py-2 text-xs font-medium text-slate-200 transition hover:bg-white/[0.09]"
+                  >
+                    <Share2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Share to YouTube</span>
+                  </button>
+                </div>
+              </div>
+              <video
+                controls
+                playsInline
+                width={1280}
+                height={720}
+                src={nativeVideoUrl}
+                className="aspect-video w-full max-h-[380px] rounded-xl border border-white/[0.1] bg-black"
+              />
+            </section>
+          ) : enhanceLoopVideoUrl && enhanceLoopResult ? (
+            <section
+              aria-label="Quality-certified video ready for download"
+              className="atelier-surface space-y-3.5 rounded-2xl border border-emerald-500/40 p-5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-emerald-400">
+                    Quality-Certified Master ({enhanceLoopResult.bestScore}/100)
+                  </p>
+                  <h3 className="text-base font-semibold text-slate-100">
+                    {enhanceLoopResult.fileName}
+                  </h3>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <a
+                    href={enhanceLoopVideoUrl}
+                    download={enhanceLoopResult.fileName}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-[#d8a84e] px-4 py-2 text-xs font-semibold text-[#0a0a0c]"
+                  >
+                    <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Download Certified MP4</span>
+                  </a>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleShareMobileVideo(
+                        enhanceLoopResult.blob,
+                        enhanceLoopResult.fileName,
+                        blueprint.title
+                      )
+                    }
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-white/[0.14] px-3.5 py-2 text-xs font-medium text-slate-200"
+                  >
+                    <Share2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Share to YouTube</span>
+                  </button>
+                </div>
+              </div>
+              <video
+                controls
+                playsInline
+                width={1280}
+                height={720}
+                src={enhanceLoopVideoUrl}
+                className="aspect-video w-full max-h-[380px] rounded-xl border border-white/[0.1] bg-black"
+              />
+            </section>
+          ) : (
+            <div className="atelier-well flex flex-wrap items-center justify-between gap-3 rounded-2xl px-4 py-3">
+              <div className="flex items-center gap-2.5 text-xs text-slate-300">
+                <Film className="h-4 w-4 shrink-0 text-[#d8a84e]" aria-hidden="true" />
+                <span>
+                  <strong className="text-slate-100">Ready-to-Download Master:</strong> Lord Shiva 30s HD Teaser is live now, or click <em>Render Pilot Clip</em> on any shot below to generate &amp; download a new MP4 here.
+                </span>
+              </div>
+              <a
+                href="/media/lord_shiva_teaser_30s.mp4"
+                download="lord_shiva_teaser_30s.mp4"
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-[#d8a84e] px-3.5 py-1.5 text-xs font-semibold text-[#0a0a0c] transition hover:bg-[#e5bc6c]"
+              >
+                <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Download Lord Shiva HD MP4</span>
+              </a>
+            </div>
+          )}
+
+          {/* 5-Stage Pipeline Sub-Navigation */}
           <div role="tablist" aria-label="Production stages" className="atelier-tablist">
             <button
               type="button"
@@ -1082,22 +1468,39 @@ export function VideoStudioHub({
 
               {/* Editable Shot Timeline */}
               <section className="space-y-3">
-                <div className="flex items-center justify-between">
-                  <h3 className="text-sm font-semibold text-slate-100">
-                    Keyframe Shot Sheet ({blueprint.shots.length} Flagship Beats)
-                  </h3>
-                  <button
-                    type="button"
-                    onClick={handleAddShot}
-                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-white/[0.12] bg-white/[0.03] px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-white/[0.08]"
-                  >
-                    <Plus className="h-3.5 w-3.5 text-[#d8a84e]" aria-hidden="true" />
-                    <span>Add Shot</span>
-                  </button>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-semibold text-slate-100">
+                      Keyframe Shot Sheet ({blueprint.shots.length} Flagship Beats • {activeLanguage.name} 100% Lip-Sync)
+                    </h3>
+                    <p className="text-[11px] text-slate-500">
+                      Editing any dialogue auto-adjusts clip length ({durationAdjustMode === 'manual' ? 'manual mode' : '0% audio/video stretch enabled'}).
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => handleAutoFitAllShots()}
+                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[#d8a84e]/45 bg-[#d8a84e]/10 px-3 py-1.5 text-xs font-medium text-[#f4dfb4] hover:bg-[#d8a84e]/20"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5 text-[#d8a84e]" aria-hidden="true" />
+                      <span>Auto-Fit All Shots (0% Stretch)</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleAddShot}
+                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-white/[0.12] bg-white/[0.03] px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-white/[0.08]"
+                    >
+                      <Plus className="h-3.5 w-3.5 text-[#d8a84e]" aria-hidden="true" />
+                      <span>Add Shot</span>
+                    </button>
+                  </div>
                 </div>
 
                 {blueprint.shots.map((shot) => {
-                  const timing = analyzeDialogueTiming(shot);
+                  const timing = analyzeDialogueTiming(shot, activeLanguage.code);
+                  const needsAutoFit =
+                    timing.status === 'split_needed' || timing.status === 'trim_recommended';
                   return (
                     <article key={shot.id} className="atelier-surface space-y-3.5 rounded-2xl p-5">
                       <div className="flex flex-wrap items-start justify-between gap-3">
@@ -1106,6 +1509,11 @@ export function VideoStudioHub({
                             <span className="atelier-mono rounded-md bg-white/[0.06] px-2 py-0.5 font-semibold text-[#d8a84e]">
                               SHOT {String(shot.shotNumber).padStart(2, '0')} • ACT {shot.act} • {shot.durationSeconds}s
                             </span>
+                            {shot.omniSegments && shot.omniSegments.length > 1 && (
+                              <span className="atelier-mono rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-300">
+                                Chained: {shot.omniSegments.map((s) => `${s}s`).join(' + ')}
+                              </span>
+                            )}
                             <span
                               className={`text-[11px] font-medium ${
                                 timing.status === 'split_needed'
@@ -1125,6 +1533,17 @@ export function VideoStudioHub({
                         </div>
 
                         <div className="flex flex-wrap items-center gap-2">
+                          {needsAutoFit && (
+                            <button
+                              type="button"
+                              onClick={() => handleAutoFitSingleShot(shot.id)}
+                              className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-amber-400/50 bg-amber-400/15 px-2.5 py-1 text-[11px] font-semibold text-amber-200 hover:bg-amber-400/25"
+                            >
+                              <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                              <span>Auto-Fit Clip</span>
+                            </button>
+                          )}
+
                           <button
                             type="button"
                             onClick={() => handleToggleShotShort(shot.id)}
@@ -1151,12 +1570,16 @@ export function VideoStudioHub({
 
                           <button
                             type="button"
-                            onClick={() => void handleGenerateNativeOmniVideo(shot.visualPrompt)}
+                            onClick={() => void handleGenerateNativeOmniVideo(shot)}
                             disabled={generatingNative}
-                            className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-white/[0.1] bg-white/[0.03] px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:bg-white/[0.08] disabled:opacity-50"
+                            className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[#d8a84e]/40 bg-[#d8a84e]/10 px-2.5 py-1 text-[11px] font-medium text-[#f4dfb4] hover:bg-[#d8a84e]/20 disabled:opacity-50"
                           >
                             <Film className="h-3 w-3 text-[#d8a84e]" aria-hidden="true" />
-                            <span>Render Pilot Clip</span>
+                            <span>
+                              {generatingNative
+                                ? 'Rendering...'
+                                : `Render ${shot.durationSeconds}s Pilot (${activeLanguage.name})`}
+                            </span>
                           </button>
 
                           {blueprint.shots.length > 1 && (

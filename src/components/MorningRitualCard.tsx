@@ -57,6 +57,7 @@ interface MorningRitualCardProps {
   onSaveConfig: (next: MorningRitualConfig) => Promise<void>;
   onTriggerWakeUpSync: () => Promise<void>;
   onOpenFitness: () => void;
+  onCompletedCountChange?: (completed: number, total: number) => void;
 }
 
 const AREA_ACCENT_STYLES: Record<HrcmArea, string> = {
@@ -82,6 +83,7 @@ export function MorningRitualCard({
   onSaveConfig,
   onTriggerWakeUpSync,
   onOpenFitness,
+  onCompletedCountChange,
 }: MorningRitualCardProps) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState<MorningRitualConfig>(config);
@@ -98,6 +100,10 @@ export function MorningRitualCard({
   const completedCount = Object.values(checkedIndices).filter(Boolean).length;
   const totalCount = config.affirmations.length;
   const activeRule4Tip = config.rule4Tip?.trim() || HRCM_RULE_4_TIP;
+
+  useEffect(() => {
+    onCompletedCountChange?.(completedCount, totalCount);
+  }, [completedCount, totalCount, onCompletedCountChange]);
 
   const activeWorkoutTitle =
     lastSyncResult?.workoutRecommendation.title ||

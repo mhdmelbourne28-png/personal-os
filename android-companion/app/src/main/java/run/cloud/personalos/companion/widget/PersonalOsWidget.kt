@@ -48,21 +48,21 @@ class PersonalOsWidget : GlanceAppWidget() {
 
 @Composable
 private fun PersonalOsWidgetContent(state: WidgetDashboardState) {
-    val bgCard = ColorProvider(Color(0xFF020617))
-    val surfaceRow = ColorProvider(Color(0xFF0F172A))
-    val textPrimary = ColorProvider(Color(0xFFF8FAFC))
-    val textMuted = ColorProvider(Color(0xFF94A3B8))
-    val accentAmber = ColorProvider(Color(0xFFFBBF24))
-    val accentSky = ColorProvider(Color(0xFF38BDF8))
+    val bgCard = ColorProvider(Color(0xFF0A0A0C))
+    val surfaceRow = ColorProvider(Color(0xFF131418))
+    val textPrimary = ColorProvider(Color(0xFFF5F2EB))
+    val textMuted = ColorProvider(Color(0xFFA49E94))
+    val accentGold = ColorProvider(Color(0xFFD8A84E))
+    val darkOnGold = ColorProvider(Color(0xFF0A0A0C))
     val badgeBg = when (state.readinessBand) {
-        ReadinessBand.PEAK -> ColorProvider(Color(0xFF064E3B))
-        ReadinessBand.STEADY -> ColorProvider(Color(0xFF0C4A6E))
-        ReadinessBand.RECOVER -> ColorProvider(Color(0xFF78350F))
+        ReadinessBand.PEAK -> ColorProvider(Color(0xFF12281F))
+        ReadinessBand.STEADY -> ColorProvider(Color(0xFF241D11))
+        ReadinessBand.RECOVER -> ColorProvider(Color(0xFF2C1616))
     }
     val badgeText = when (state.readinessBand) {
-        ReadinessBand.PEAK -> ColorProvider(Color(0xFF6EE7B7))
-        ReadinessBand.STEADY -> ColorProvider(Color(0xFF7DD3FC))
-        ReadinessBand.RECOVER -> ColorProvider(Color(0xFFFCD34D))
+        ReadinessBand.PEAK -> ColorProvider(Color(0xFF54BA90))
+        ReadinessBand.STEADY -> ColorProvider(Color(0xFFD8A84E))
+        ReadinessBand.RECOVER -> ColorProvider(Color(0xFFDF7B7B))
     }
 
     Column(
@@ -99,7 +99,7 @@ private fun PersonalOsWidgetContent(state: WidgetDashboardState) {
 
         Spacer(modifier = GlanceModifier.height(10.dp))
 
-        // Morning Affirmation Banner
+        // HRCM Morning Affirmation Banner
         Column(
             modifier = GlanceModifier
                 .fillMaxWidth()
@@ -108,8 +108,8 @@ private fun PersonalOsWidgetContent(state: WidgetDashboardState) {
                 .padding(10.dp),
         ) {
             Text(
-                text = "MORNING AFFIRMATION",
-                style = TextStyle(color = accentAmber, fontSize = 10.sp, fontWeight = FontWeight.Bold),
+                text = "HRCM™ MORNING FREQUENCY",
+                style = TextStyle(color = accentGold, fontSize = 10.sp, fontWeight = FontWeight.Bold),
             )
             Spacer(modifier = GlanceModifier.height(3.dp))
             Text(
@@ -125,7 +125,7 @@ private fun PersonalOsWidgetContent(state: WidgetDashboardState) {
         Text(
             text = "Exercise: ${state.workoutTitle}",
             maxLines = 1,
-            style = TextStyle(color = accentSky, fontSize = 12.sp, fontWeight = FontWeight.Medium),
+            style = TextStyle(color = accentGold, fontSize = 12.sp, fontWeight = FontWeight.Medium),
         )
         Text(
             text = "Sleep ${"%.1f".format(state.sleepHours)}h • RHR ${state.restingHeartRate} bpm • ${state.steps} steps",
@@ -155,11 +155,11 @@ private fun PersonalOsWidgetContent(state: WidgetDashboardState) {
                 text = "Open OS",
                 modifier = GlanceModifier
                     .defaultWeight()
-                    .background(ColorProvider(Color(0xFF0284C7)))
+                    .background(accentGold)
                     .cornerRadius(10.dp)
                     .clickable(actionStartActivity<MainActivity>())
                     .padding(horizontal = 10.dp, vertical = 7.dp),
-                style = TextStyle(color = textPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold),
+                style = TextStyle(color = darkOnGold, fontSize = 12.sp, fontWeight = FontWeight.Bold),
             )
         }
     }

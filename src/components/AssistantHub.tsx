@@ -124,8 +124,8 @@ export function AssistantHub({
   topGoal: Goal | null;
   onQuickBookWindow: (window: FreeTimeWindow, mode: 'goal' | 'workout', slot: AccountSlot) => void;
   onRequestSaveDraft: (slot: AccountSlot, payload: { to: string; subject: string; body: string }) => void;
-  autoSyncMinutes: 0 | 5 | 15;
-  onChangeAutoSyncMinutes: (val: 0 | 5 | 15) => void;
+  autoSyncMinutes: 0 | 10 | 12 | 15;
+  onChangeAutoSyncMinutes: (val: 0 | 10 | 12 | 15) => void;
   lastAutoSyncAt: string | null;
   autoSyncing: boolean;
   onSyncAllConnectedNow: () => Promise<void>;
@@ -504,7 +504,7 @@ export function AssistantHub({
             </p>
 
             <div className="mt-3 flex flex-wrap items-center gap-1.5">
-              {([0, 5, 15] as const).map((mins) => (
+              {([0, 10, 12, 15] as const).map((mins) => (
                 <button
                   key={mins}
                   type="button"
@@ -512,8 +512,8 @@ export function AssistantHub({
                   onClick={() => onChangeAutoSyncMinutes(mins)}
                   className={`cursor-pointer rounded-lg px-3 py-1.5 text-xs font-medium transition ${
                     autoSyncMinutes === mins
-                      ? 'bg-sky-500/20 text-sky-200 ring-1 ring-sky-500/40'
-                      : 'border border-slate-800 bg-slate-950 text-slate-400 hover:text-slate-200'
+                      ? 'bg-[#d8a84e]/20 text-[#f4dfb4] ring-1 ring-[#d8a84e]/45'
+                      : 'border border-white/[0.1] bg-[#0e0e11] text-slate-400 hover:text-slate-200'
                   }`}
                 >
                   {mins === 0 ? 'Manual Only' : `Every ${mins} min`}

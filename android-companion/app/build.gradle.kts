@@ -12,8 +12,8 @@ android {
         applicationId = "run.cloud.personalos.companion"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.5.0"
+        versionCode = 2
+        versionName = "2.0.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "PERSONAL_OS_BASE_URL", "\"https://my-personal-os.cloud.run\"")

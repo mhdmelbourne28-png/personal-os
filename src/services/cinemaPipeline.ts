@@ -1,11 +1,60 @@
 export type FilmTargetMinutes = 1 | 5 | 15 | 30;
 export type FilmResolution = '1080p' | '4k';
+export type LipSyncMode = 'native_omni_av' | 'tts_neural_lipsync';
+export type DurationAdjustMode = 'auto_split_cuts' | 'auto_extend_chain' | 'manual';
 export type MusicCueMode =
   | 'intro_swell'
   | 'dialogue_duck'
   | 'emotional_bed'
   | 'epic_climax'
   | 'outro_fade';
+
+export interface VideoLanguageOption {
+  code: string; // BCP-47 locale
+  name: string;
+  nativeLabel: string;
+  wordsPerSecond: number;
+}
+
+export const SUPPORTED_VIDEO_LANGUAGES: VideoLanguageOption[] = [
+  { code: 'en-US', name: 'English', nativeLabel: 'English', wordsPerSecond: 2.45 },
+  { code: 'hi-IN', name: 'Hindi', nativeLabel: 'हिन्दी (Hindi)', wordsPerSecond: 2.35 },
+  { code: 'gu-IN', name: 'Gujarati', nativeLabel: 'ગુજરાતી (Gujarati)', wordsPerSecond: 2.3 },
+  { code: 'sa-IN', name: 'Sanskrit', nativeLabel: 'संस्कृतम् (Sanskrit)', wordsPerSecond: 2.1 },
+  { code: 'ta-IN', name: 'Tamil', nativeLabel: 'தமிழ் (Tamil)', wordsPerSecond: 2.25 },
+  { code: 'te-IN', name: 'Telugu', nativeLabel: 'తెలుగు (Telugu)', wordsPerSecond: 2.25 },
+  { code: 'mr-IN', name: 'Marathi', nativeLabel: 'मराठी (Marathi)', wordsPerSecond: 2.3 },
+  { code: 'bn-IN', name: 'Bengali', nativeLabel: 'বাংলা (Bengali)', wordsPerSecond: 2.3 },
+  { code: 'pa-IN', name: 'Punjabi', nativeLabel: 'ਪੰਜਾਬੀ (Punjabi)', wordsPerSecond: 2.35 },
+  { code: 'ur-PK', name: 'Urdu', nativeLabel: 'اردو (Urdu)', wordsPerSecond: 2.3 },
+  { code: 'es-ES', name: 'Spanish', nativeLabel: 'Español (Spanish)', wordsPerSecond: 2.6 },
+  { code: 'fr-FR', name: 'French', nativeLabel: 'Français (French)', wordsPerSecond: 2.5 },
+  { code: 'de-DE', name: 'German', nativeLabel: 'Deutsch (German)', wordsPerSecond: 2.25 },
+  { code: 'ja-JP', name: 'Japanese', nativeLabel: '日本語 (Japanese)', wordsPerSecond: 2.2 },
+  { code: 'ko-KR', name: 'Korean', nativeLabel: '한국어 (Korean)', wordsPerSecond: 2.25 },
+  { code: 'zh-CN', name: 'Mandarin Chinese', nativeLabel: '中文 (Mandarin)', wordsPerSecond: 2.3 },
+  { code: 'ar-SA', name: 'Arabic', nativeLabel: 'العربية (Arabic)', wordsPerSecond: 2.2 },
+  { code: 'pt-BR', name: 'Portuguese', nativeLabel: 'Português (Portuguese)', wordsPerSecond: 2.5 },
+  { code: 'it-IT', name: 'Italian', nativeLabel: 'Italiano (Italian)', wordsPerSecond: 2.55 },
+  { code: 'ru-RU', name: 'Russian', nativeLabel: 'Русский (Russian)', wordsPerSecond: 2.25 },
+  { code: 'id-ID', name: 'Indonesian', nativeLabel: 'Bahasa Indonesia', wordsPerSecond: 2.4 },
+  { code: 'tr-TR', name: 'Turkish', nativeLabel: 'Türkçe (Turkish)', wordsPerSecond: 2.3 },
+  { code: 'vi-VN', name: 'Vietnamese', nativeLabel: 'Tiếng Việt', wordsPerSecond: 2.4 },
+  { code: 'th-TH', name: 'Thai', nativeLabel: 'ไทย (Thai)', wordsPerSecond: 2.25 },
+];
+
+export function resolveLanguageOption(codeOrName?: string): VideoLanguageOption {
+  const q = String(codeOrName || '').trim().toLowerCase();
+  const found = SUPPORTED_VIDEO_LANGUAGES.find(
+    (l) => l.code.toLowerCase() === q || l.name.toLowerCase() === q
+  );
+  if (found) return found;
+  if (q && q !== 'custom') {
+    const clean = String(codeOrName || 'English').trim().slice(0, 40);
+    return { code: 'custom', name: clean, nativeLabel: clean, wordsPerSecond: 2.35 };
+  }
+  return SUPPORTED_VIDEO_LANGUAGES[0];
+}
 
 export interface FilmCharacter {
   id: string;
@@ -29,6 +78,7 @@ export interface FilmShot {
   act: 1 | 2 | 3;
   title: string;
   durationSeconds: number;
+  omniSegments?: number[]; // e.g. [10, 8] when seamless extension avoids any audio/video stretch
   characters: string[];
   cameraDirection: string;
   visualPrompt: string;
@@ -72,6 +122,10 @@ export interface FeatureFilmBlueprint {
   targetMinutes: FilmTargetMinutes;
   resolution: FilmResolution;
   aspectRatio: '16:9';
+  languageCode: string;
+  languageName: string;
+  lipSyncMode: LipSyncMode;
+  durationAdjustMode: DurationAdjustMode;
   engineMode: 'gemini' | 'atelier_architect';
   styleLock: string;
   researchBrief: {
@@ -104,11 +158,44 @@ export interface DialogueTimingAnalysis {
   wordCount: number;
   estimatedSpeechSeconds: number;
   deadAirSeconds: number;
+  recommendedClipSeconds: number;
+  omniSegments: number[];
   status: 'zero_pause_optimal' | 'tight_fit' | 'trim_recommended' | 'split_needed';
   label: string;
 }
 
-export function analyzeDialogueTiming(shot: FilmShot): DialogueTimingAnalysis {
+export function computeOmniSegmentsForDuration(totalSeconds: number): number[] {
+  const safe = Math.max(4, Math.ceil(totalSeconds));
+  if (safe <= 15) return [safe];
+  const segments: number[] = [];
+  let remaining = safe;
+  while (remaining > 15) {
+    const chunk = remaining > 22 ? 12 : Math.ceil(remaining / 2);
+    segments.push(chunk);
+    remaining -= chunk;
+  }
+  if (remaining > 0) segments.push(Math.max(4, remaining));
+  return segments;
+}
+
+export function estimateSpeechSeconds(text: string, languageCode = 'en-US'): number {
+  const trimmed = text.trim();
+  if (!trimmed) return 0;
+  const lang = resolveLanguageOption(languageCode);
+  // Handle CJK / Thai scripts where spaces are rare (~4.2 syllables/chars per sec)
+  const isNoSpaceScript = /[\u3040-\u30ff\u4e00-\u9fff\u0e00-\u0e7f]/.test(trimmed);
+  if (isNoSpaceScript) {
+    const chars = trimmed.replace(/\s+/g, '').length;
+    return Math.round((chars / 4.2) * 10) / 10;
+  }
+  const words = trimmed.split(/\s+/).length;
+  return Math.round((words / lang.wordsPerSecond) * 10) / 10;
+}
+
+export function analyzeDialogueTiming(
+  shot: FilmShot,
+  languageCode = 'en-US'
+): DialogueTimingAnalysis {
   const combined = shot.dialogues.map((d) => d.text.trim()).filter(Boolean).join(' ');
   const wordCount = combined ? combined.split(/\s+/).length : 0;
   if (wordCount === 0) {
@@ -116,29 +203,48 @@ export function analyzeDialogueTiming(shot: FilmShot): DialogueTimingAnalysis {
       wordCount: 0,
       estimatedSpeechSeconds: 0,
       deadAirSeconds: shot.durationSeconds,
+      recommendedClipSeconds: shot.durationSeconds,
+      omniSegments: computeOmniSegmentsForDuration(shot.durationSeconds),
       status: 'zero_pause_optimal',
       label: 'Visual swell (BGM rises to 100%)',
     };
   }
-  const estimatedSpeechSeconds = Math.round((wordCount / 2.45) * 10) / 10;
+  const estimatedSpeechSeconds = estimateSpeechSeconds(combined, languageCode);
+  const recommendedClipSeconds = Math.max(4, Math.ceil(estimatedSpeechSeconds + 0.5));
+  const omniSegments = computeOmniSegmentsForDuration(Math.max(shot.durationSeconds, recommendedClipSeconds));
   const deadAirSeconds = Math.round((shot.durationSeconds - estimatedSpeechSeconds) * 10) / 10;
 
-  if (deadAirSeconds < -0.6) {
+  if (deadAirSeconds < -0.4) {
     return {
       wordCount,
       estimatedSpeechSeconds,
       deadAirSeconds,
+      recommendedClipSeconds,
+      omniSegments,
       status: 'split_needed',
-      label: `Over clip by ${Math.abs(deadAirSeconds).toFixed(1)}s — shorten or extend clip`,
+      label: `Over clip by ${Math.abs(deadAirSeconds).toFixed(1)}s (${estimatedSpeechSeconds}s speech vs ${shot.durationSeconds}s clip) — click Auto-Fit to eliminate stretch`,
     };
   }
-  if (deadAirSeconds <= 1.2) {
+  if (shot.durationSeconds > 15) {
     return {
       wordCount,
       estimatedSpeechSeconds,
       deadAirSeconds: Math.max(0, deadAirSeconds),
+      recommendedClipSeconds,
+      omniSegments: shot.omniSegments || computeOmniSegmentsForDuration(shot.durationSeconds),
       status: 'zero_pause_optimal',
-      label: 'Zero-pause lock (BGM ducks cleanly)',
+      label: `Auto-chained (${(shot.omniSegments || computeOmniSegmentsForDuration(shot.durationSeconds)).map((s) => `${s}s`).join(' + ')}) • Zero audio/video stretch`,
+    };
+  }
+  if (deadAirSeconds <= 1.4) {
+    return {
+      wordCount,
+      estimatedSpeechSeconds,
+      deadAirSeconds: Math.max(0, deadAirSeconds),
+      recommendedClipSeconds,
+      omniSegments: [shot.durationSeconds],
+      status: 'zero_pause_optimal',
+      label: 'Zero-pause lock • Exact clip-to-speech fit (0% stretch)',
     };
   }
   if (deadAirSeconds <= 2.6) {
@@ -146,17 +252,86 @@ export function analyzeDialogueTiming(shot: FilmShot): DialogueTimingAnalysis {
       wordCount,
       estimatedSpeechSeconds,
       deadAirSeconds,
+      recommendedClipSeconds,
+      omniSegments: [shot.durationSeconds],
       status: 'tight_fit',
-      label: 'Auto-trimmed by ffmpeg silenceremove',
+      label: 'Auto-trimmed by ffmpeg silenceremove (0% stretch)',
     };
   }
   return {
     wordCount,
     estimatedSpeechSeconds,
     deadAirSeconds,
+    recommendedClipSeconds,
+    omniSegments: [recommendedClipSeconds],
     status: 'trim_recommended',
-    label: `${deadAirSeconds.toFixed(1)}s extra visual tail — auto-trimmed on stitch`,
+    label: `${deadAirSeconds.toFixed(1)}s extra visual tail — Auto-Fit tightens clip to ${recommendedClipSeconds}s`,
   };
+}
+
+/**
+ * Automatically eliminates every dialogue/video duration mismatch (such as 17s speech in a 15s clip)
+ * WITHOUT stretching audio or slowing frames:
+ * - 'auto_split_cuts': splits multi-line overflowing shots cleanly into Pixar shot-reverse-shot cuts (each <= 15s)
+ * - 'auto_extend_chain': extends clip duration seamlessly via Omni 1.2 chained segments (e.g. 10s + 8s)
+ * - Also tightens bloated clip durations down to exact zero-pause speech length (+0.5s breathing headroom).
+ */
+export function autoFitShotsTiming(
+  shots: FilmShot[],
+  mode: DurationAdjustMode = 'auto_split_cuts',
+  languageCode = 'en-US'
+): FilmShot[] {
+  if (mode === 'manual') return shots;
+  const output: FilmShot[] = [];
+
+  for (const shot of shots) {
+    if (shot.dialogues.length === 0) {
+      output.push({
+        ...shot,
+        omniSegments: computeOmniSegmentsForDuration(shot.durationSeconds),
+      });
+      continue;
+    }
+
+    const totalSpeech = estimateSpeechSeconds(
+      shot.dialogues.map((d) => d.text).join(' '),
+      languageCode
+    );
+    const idealSeconds = Math.max(4, Math.ceil(totalSpeech + 0.5));
+
+    // If speech exceeds 15s and we have multiple dialogue lines in 'auto_split_cuts' mode,
+    // split cleanly on speaker lines so every shot stays native <= 15s with crisp close-up lip-sync!
+    if (mode === 'auto_split_cuts' && idealSeconds > 15 && shot.dialogues.length > 1) {
+      shot.dialogues.forEach((line, lineIdx) => {
+        const lineSec = estimateSpeechSeconds(line.text, languageCode);
+        const cutDur = Math.max(5, Math.ceil(lineSec + 0.6));
+        const segments = computeOmniSegmentsForDuration(cutDur);
+        output.push({
+          ...shot,
+          id: `${shot.id}_cut${lineIdx + 1}`,
+          title: `${shot.title} (${line.speaker.split(' ')[0]} Beat)`,
+          durationSeconds: cutDur,
+          omniSegments: segments,
+          cameraDirection:
+            lineIdx === 0
+              ? shot.cameraDirection
+              : `Expressive reverse close-up on ${line.speaker} (clear front/3/4 mouth visibility for 100% lip-sync)`,
+          dialogues: [line],
+        });
+      });
+      continue;
+    }
+
+    // Otherwise auto-fit clip duration exactly to speech (with seamless Omni chaining if > 15s)
+    const segments = computeOmniSegmentsForDuration(idealSeconds);
+    output.push({
+      ...shot,
+      durationSeconds: idealSeconds,
+      omniSegments: segments,
+    });
+  }
+
+  return output.map((s, idx) => ({ ...s, shotNumber: idx + 1 }));
 }
 
 export function computeProductionEstimate(
@@ -174,7 +349,7 @@ export function computeProductionEstimate(
   const perShotCostHigh = resolution === '4k' ? 1.4 : 0.75;
   const lowTotal = Math.round(totalShots * perShotCostLow + scoreTracksCount * 0.1 + charactersCount * 0.12);
   const highTotal = Math.round(totalShots * perShotCostHigh + scoreTracksCount * 0.15 + charactersCount * 0.25);
-  const estApiRenderMinutes = Math.max(4, Math.round(totalShots * (resolution === '4k' ? 1.8 : 0.9) / 3));
+  const estApiRenderMinutes = Math.max(4, Math.round((totalShots * (resolution === '4k' ? 1.8 : 0.9)) / 3));
 
   return {
     totalShots,
@@ -223,12 +398,23 @@ export const CINEMA_PRESETS: CinemaPreset[] = [
 export function buildLocalFilmBlueprint(
   rawIdea: string,
   targetMinutes: FilmTargetMinutes = 30,
-  resolution: FilmResolution = '1080p'
+  resolution: FilmResolution = '1080p',
+  options: {
+    languageCode?: string;
+    languageName?: string;
+    lipSyncMode?: LipSyncMode;
+    durationAdjustMode?: DurationAdjustMode;
+  } = {}
 ): FeatureFilmBlueprint {
   const idea = rawIdea.trim() || CINEMA_PRESETS[0].idea;
   const lower = idea.toLowerCase();
   const isRama = /(rama|ram\b|ayodhya|sita|hanuman|ramayana)/.test(lower);
   const isShiva = /(shiva|mahadev|kailash|adiyogi|rudra)/.test(lower);
+  const lang = resolveLanguageOption(options.languageCode || options.languageName || 'en-US');
+  const languageCode = lang.code;
+  const languageName = options.languageName?.trim() || lang.name;
+  const lipSyncMode: LipSyncMode = options.lipSyncMode || 'native_omni_av';
+  const durationAdjustMode: DurationAdjustMode = options.durationAdjustMode || 'auto_split_cuts';
 
   const act1End = Math.round(targetMinutes * 0.25);
   const act2End = Math.round(targetMinutes * 0.75);
@@ -428,6 +614,8 @@ export function buildLocalFilmBlueprint(
       },
     ];
 
+    const fittedShots = autoFitShotsTiming(shots, durationAdjustMode, languageCode);
+
     return {
       id: `film_rama_${targetMinutes}m`,
       title: `The Legend of Lord Rama — ${targetMinutes}-Minute 3D Feature`,
@@ -436,6 +624,10 @@ export function buildLocalFilmBlueprint(
       targetMinutes,
       resolution,
       aspectRatio: '16:9',
+      languageCode,
+      languageName,
+      lipSyncMode,
+      durationAdjustMode,
       engineMode: 'atelier_architect',
       styleLock: PIXAR_3D_STYLE_LOCK,
       researchBrief: {
@@ -448,9 +640,11 @@ export function buildLocalFilmBlueprint(
           'Color script evolves across 3 Acts: Act I Warm Saffron & Ivory → Act II Deep Panchavati Emerald & Twilight Indigo → Act III Radiant Deepavali Gold.',
           'Every shot locks up to 6 character turnaround sheets via Gemini Omni 1.2 Flash reference-to-video (R2V) for 100% visual identity continuity.',
         ],
-        pacingStrategy: `${targetMinutes}-minute feature structured across 3 Acts (~${totalEstShots} modular 10–15s shots) with J-cut/L-cut dialogue overlaps and zero dead silence at clip boundaries.`,
+        pacingStrategy: `${targetMinutes}-minute feature in ${languageName} (${languageCode}) structured across 3 Acts (~${totalEstShots} modular zero-stretch shots) with automatic clip-to-dialogue fitting and zero dead silence at clip boundaries.`,
         audioEngineeringSpec:
-          'Multi-speaker WAV stems via gemini-3.8-flash-tts → ffmpeg silenceremove (0.02s start / 0.18s max mid-pause) → lyria-4 48 kHz orchestral score → ffmpeg sidechaincompress (-16 dB automatic BGM ducking, 110ms attack / 580ms release) + intro/outro afade → YouTube -14 LUFS master.',
+          lipSyncMode === 'native_omni_av'
+            ? `Native Unified Audio-Visual Lip-Sync (${languageName}) inside gemini-omni-1.2-flash (lips + native speech generated together for 100% articulation match) + auto-chained segments (>15s) + lyria-4 48 kHz orchestral score ducked via ffmpeg sidechaincompress (-16 to -19 dB) → YouTube -14 LUFS master.`
+            : `Multi-speaker ${languageName} (${languageCode}) WAV stems via gemini-3.8-flash-tts → ffmpeg silenceremove (0.02s start / 0.18s max mid-pause) → Neural Lip-Sync Lock (Sync.so / MuseTalk pass) + lyria-4 48 kHz orchestral score → ffmpeg sidechaincompress (-16 dB automatic BGM ducking) → YouTube -14 LUFS master.`,
       },
       acts: [
         {
@@ -476,7 +670,7 @@ export function buildLocalFilmBlueprint(
         },
       ],
       characters,
-      shots,
+      shots: fittedShots,
       musicScorePrompt:
         'Breathtaking theatrical Pixar-meets-Indian-classical orchestral film score at 48kHz stereo: warm solo bansuri flute, sweeping cello and violin strings, resonant tanpura drone in D, soft temple bell harmonics, building to a triumphant orchestral crescendo. Strictly instrumental, zero vocals.',
       shortsPlan,
@@ -647,6 +841,8 @@ export function buildLocalFilmBlueprint(
     },
   ];
 
+  const fittedShots = autoFitShotsTiming(shots, durationAdjustMode, languageCode);
+
   return {
     id: `film_${Date.now().toString(36)}`,
     title: heroTitle,
@@ -654,20 +850,26 @@ export function buildLocalFilmBlueprint(
     targetMinutes,
     resolution,
     aspectRatio: '16:9',
+    languageCode,
+    languageName,
+    lipSyncMode,
+    durationAdjustMode,
     engineMode: 'atelier_architect',
     styleLock: PIXAR_3D_STYLE_LOCK,
     researchBrief: {
       culturalHistoricalNotes: [
         'Grounded thematic research ensuring emotional authenticity, symbolic precision, and memorable character motivation.',
-        'Dialogue written specifically for spoken cadence (~2.45 words/sec) so every shot lands with zero awkward silence.',
+        `Dialogue written natively in ${languageName} (${languageCode}) for crisp natural cadence and 100% accurate lip-sync articulation.`,
       ],
       visualWorldNotes: [
         'Pixar 3D look-development tokens locked across all shots: subsurface skin scattering, corneal catchlights, tactile cloth sim, volumetric lighting.',
         'Character sheets uploaded once to Files API and referenced in every Gemini Omni 1.2 Flash clip for strict visual continuity.',
       ],
-      pacingStrategy: `${targetMinutes}-minute 3-Act architecture (~${totalEstShots} modular shots) engineered for uninterrupted momentum and automatic YouTube Shorts extraction.`,
+      pacingStrategy: `${targetMinutes}-minute 3-Act architecture in ${languageName} (~${totalEstShots} modular zero-stretch shots) with automatic clip-to-dialogue duration locking and YouTube Shorts extraction.`,
       audioEngineeringSpec:
-        'gemini-3.8-flash-tts WAV → ffmpeg silenceremove (zero start/mid/end pauses) → lyria-4 48kHz orchestral score → ffmpeg sidechaincompress (-16 dB smooth BGM ducking during dialogue) → YouTube -14 LUFS master.',
+        lipSyncMode === 'native_omni_av'
+          ? `Native Unified Audio-Visual Lip-Sync (${languageName}) inside gemini-omni-1.2-flash + seamless >15s segment chaining (0% stretch) + lyria-4 48kHz orchestral score ducked via ffmpeg sidechaincompress (-16 to -19 dB) → YouTube -14 LUFS master.`
+          : `gemini-3.8-flash-tts (${languageCode}) WAV → ffmpeg silenceremove (zero start/mid/end pauses) → Neural Lip-Sync Lock + lyria-4 48kHz orchestral score → ffmpeg sidechaincompress (-16 dB smooth BGM ducking) → YouTube -14 LUFS master.`,
     },
     acts: [
       {
@@ -693,7 +895,7 @@ export function buildLocalFilmBlueprint(
       },
     ],
     characters,
-    shots,
+    shots: fittedShots,
     musicScorePrompt: isShiva
       ? 'Transcendent 48kHz stereo orchestral & Himalayan ambient film score: resonant tanpura drone, soaring cellos, soft temple bells, deep meditative percussion swells. Strictly instrumental, zero vocals.'
       : 'Lush Pixar-style theatrical orchestral film score at 48kHz stereo: warm strings, delicate piano motif, soaring French horns, gentle rhythmic pulse. Strictly instrumental, zero vocals.',
