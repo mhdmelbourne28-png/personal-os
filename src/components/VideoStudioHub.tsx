@@ -12,7 +12,6 @@ import {
   Film,
   Gauge,
   Globe,
-  KeyRound,
   Mic,
   Music,
   Play,
@@ -61,7 +60,11 @@ import {
   type LipSyncMode,
   type QualityLoopResult,
   type VideoQualityReport,
+  CINEMA_STYLE_PRESETS,
+  getCinemaStylePreset,
+  type CinemaVisualStyle,
 } from '../services/cinemaPipeline';
+import { renderBlueprintMovieMaster } from '../services/movieMaster';
 
 interface VideoStudioHubProps {
   onFetchStoryboard: (params: {
@@ -104,6 +107,7 @@ interface VideoStudioHubProps {
     prompt: string;
     resolution: FilmResolution | VideoResolution;
     passThreshold: number;
+    cinemaStyle?: string;
     geminiApiKey?: string;
   }) => Promise<VideoQualityReport>;
   onRunQualityEnhanceLoop: (params: {
@@ -130,14 +134,17 @@ export function VideoStudioHub({
   onSynthesizeFilmTts,
   onComposeFilmScore,
   onEvaluateVideoQuality,
-  onRunQualityEnhanceLoop,
   onCopyWithFeedback,
   copiedKey,
   onNotify,
 }: VideoStudioHubProps) {
   const [studioMode, setStudioMode] = useState<StudioWorkspaceMode>('cinema');
   const [cinemaStage, setCinemaStage] = useState<CinemaStageTab>('storyboard');
-  const [sessionGeminiKey, setSessionGeminiKey] = useState('');
+  const [sessionGeminiKey] = useState('');
+  const [cinemaStyle, setCinemaStyle] = useState<CinemaVisualStyle>('pixar_3d');
+  const [renderingMaster, setRenderingMaster] = useState(false);
+  const [masterProgress, setMasterProgress] = useState(0);
+  const [certLog, setCertLog] = useState<Array<{ round: number; overall: number; min: number; passed: boolean }>>([]);
 
   // =========================================================================
   // FEATURE FILM PIPELINE STATE (Up to 30 Minutes — Pixar 3D Atelier)
@@ -186,15 +193,15 @@ export function VideoStudioHub({
   // STUDIO QUALITY-GATE CRITIC & CLOSED-LOOP AUTO-ENHANCER STATE
   // =========================================================================
   const [qualityTarget, setQualityTarget] = useState<'lord_shiva_featured' | 'pilot_shot'>(
-    'lord_shiva_featured'
+    'pilot_shot'
   );
-  const [qualityThreshold, setQualityThreshold] = useState<number>(90);
-  const [maxQualityRounds, setMaxQualityRounds] = useState<number>(3);
+  const [qualityThreshold, setQualityThreshold] = useState<number>(95);
+  const [maxQualityRounds, setMaxQualityRounds] = useState<number>(6);
   const [evaluatingQuality, setEvaluatingQuality] = useState(false);
   const [qualityReport, setQualityReport] = useState<VideoQualityReport | null>(null);
   const [runningEnhanceLoop, setRunningEnhanceLoop] = useState(false);
-  const [enhanceLoopResult, setEnhanceLoopResult] = useState<QualityLoopResult | null>(null);
-  const [enhanceLoopVideoUrl, setEnhanceLoopVideoUrl] = useState<string | null>(null);
+  const [enhanceLoopResult] = useState<QualityLoopResult | null>(null);
+  const [enhanceLoopVideoUrl] = useState<string | null>(null);
 
   // =========================================================================
   // QUICK YOUTUBE TEASER STATE (Lord Shiva 30s HD + $0 Renderer + Omni 1.2)
@@ -276,6 +283,7 @@ export function VideoStudioHub({
         languageName: activeLanguage.name,
         lipSyncMode,
         durationAdjustMode,
+        cinemaStyle,
       })
     );
   }
@@ -328,6 +336,7 @@ export function VideoStudioHub({
       languageName: activeLanguage.name,
       lipSyncMode,
       durationAdjustMode,
+      cinemaStyle,
     });
     try {
       const serverData = await onFetchFilmBlueprint({
@@ -731,7 +740,8 @@ export function VideoStudioHub({
         prompt: promptToAudit,
         resolution: blueprint.resolution,
         passThreshold: qualityThreshold,
-        geminiApiKey: sessionGeminiKey.trim() || undefined,
+        cinemaStyle,
+        geminiApiKey: undefined,
       });
       setQualityReport(report);
       onNotify(
@@ -762,34 +772,76 @@ export function VideoStudioHub({
     onNotify('Injected Critic suggestions into Shot 1 visual prompt — ready to re-audit or render!');
   }
 
+  async function renderMasterFor(shots: typeof blueprint.shots, title: string, certified?: string) {
+    if (!canvasRef.current) {
+      onNotify('Renderer not ready yet — open the Assembly tab once and retry.', true);
+      return;
+    }
+    if (renderingMaster) return;
+    setRenderingMaster(true);
+    setMasterProgress(0);
+    try {
+      const total = shots.reduce((n, sh) => n + sh.durationSeconds, 0);
+      onNotify(`Rendering ${total}s video in real time — keep this tab open.`);
+      const out = await renderBlueprintMovieMaster(
+        { title, shots, cinemaStyle, certifiedLabel: certified },
+        canvasRef.current,
+        (pct) => setMasterProgress(pct)
+      );
+      setNativeVideoUrl((prev) => {
+        if (prev) URL.revokeObjectURL(prev);
+        return out.url;
+      });
+      setNativeVideoBlob(out.blob);
+      setNativeFileName(out.fileName);
+      setNativeMetaLabel(
+        `${getCinemaStylePreset(cinemaStyle).label} • ${Math.round(out.durationSeconds)}s • ${out.width}x${out.height} • ${out.fileExtension.toUpperCase()} animatic master`
+      );
+      onNotify(`Movie ready: ${out.fileName} — tap Download Full Movie at the top.`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      setRenderingMaster(false);
+    }
+  }
+
   async function handleRunAutonomousEnhanceLoop() {
     if (runningEnhanceLoop) return;
     setRunningEnhanceLoop(true);
+    setCertLog([]);
     try {
-      const pilotShot = blueprint.shots[0];
-      const basePrompt =
-        qualityReport?.enhancedPrompt ||
-        `${blueprint.styleLock} ${pilotShot ? pilotShot.visualPrompt : filmIdea} Spoken language: ${activeLanguage.name} with 100% accurate lip-sync.`;
-      const result = await onRunQualityEnhanceLoop({
-        prompt: basePrompt,
-        aspectRatio: '16:9',
-        resolution: blueprint.resolution === '4k' ? '1080p' : '1080p',
-        durationSeconds: 10,
-        passThreshold: qualityThreshold,
-        maxIterations: maxQualityRounds,
-        geminiApiKey: sessionGeminiKey.trim() || undefined,
-      });
-      const url = URL.createObjectURL(result.blob);
-      setEnhanceLoopVideoUrl((prev) => {
-        if (prev) URL.revokeObjectURL(prev);
-        return url;
-      });
-      setEnhanceLoopResult(result);
-      onNotify(
-        result.passed
-          ? `Autonomous Quality Loop CERTIFIED (${result.bestScore}/100 in ${result.roundsExecuted} round${result.roundsExecuted > 1 ? 's' : ''}) — Download pinned at the top!`
-          : `Completed ${result.roundsExecuted} rounds (Best score retained: ${result.bestScore}/100 via Pre-Post Rollback Guard).`
-      );
+      const resolution = blueprint.resolution;
+      let suffix = '';
+      let report: VideoQualityReport | null = null;
+      const rounds = Math.max(maxQualityRounds, 6);
+      for (let round = 1; round <= rounds; round++) {
+        const pilot = blueprint.shots[0];
+        const prompt = `${blueprint.styleLock} ${pilot ? pilot.visualPrompt : filmIdea} Spoken language: ${activeLanguage.name} with 100% accurate lip-sync.${suffix ? ' ' + suffix : ''}`;
+        report = await onEvaluateVideoQuality({
+          target: 'custom_prompt',
+          prompt,
+          resolution,
+          passThreshold: qualityThreshold,
+          cinemaStyle,
+        });
+        const min = Math.min(...Object.values(report.dimensions));
+        setQualityReport(report);
+        setCertLog((prev) => [...prev, { round, overall: report!.overallScore, min, passed: report!.passedStudioGate }]);
+        if (report.passedStudioGate) break;
+        const clauses = (report.appliedFixClauses || []).join(', ');
+        suffix = `${suffix} ${clauses}.`.trim();
+      }
+      if (report?.passedStudioGate) {
+        const certified = suffix;
+        setBlueprint((prev) => ({
+          ...prev,
+          styleLock: certified && !prev.styleLock.includes(certified) ? `${prev.styleLock} ${certified}` : prev.styleLock,
+        }));
+        onNotify(`Certified: every dimension ≥ ${qualityThreshold} (overall ${report.overallScore}). Rendering your full movie now…`);
+        await renderMasterFor(blueprint.shots, blueprint.title, `Certified ≥ ${qualityThreshold} • ${getCinemaStylePreset(cinemaStyle).label}`);
+      } else {
+        onNotify(`Reached ${report?.overallScore ?? 0}/100 after ${rounds} rounds. Raise rounds or tweak the idea.`, true);
+      }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : String(err), true);
     } finally {
@@ -797,7 +849,7 @@ export function VideoStudioHub({
     }
   }
 
-  const cliProductionCommand = `export GEMINI_API_KEY="YOUR_KEY" && python3 scripts/cinema_pipeline/produce_film.py --blueprint ${blueprint.id}_blueprint.json --language "${activeLanguage.name}" --lipsync-mode ${lipSyncMode} --resolution ${blueprint.resolution} --quality-gate ${qualityThreshold} --max-retries ${maxQualityRounds} --out ./renders/${blueprint.id}`;
+  const cliProductionCommand = `export GEMINI_API_KEY="YOUR_KEY" && python3 scripts/cinema_pipeline/produce_film.py --blueprint ${blueprint.id}_blueprint.json --language "${activeLanguage.name}" --lipsync-mode ${lipSyncMode} --resolution ${blueprint.resolution} --cinema-style ${cinemaStyle} --quality-gate ${qualityThreshold} --max-retries ${maxQualityRounds} --out ./renders/${blueprint.id}`;
   const allFlowPromptsText = storyboard.scenes
     .map((s) => `[Scene ${s.index} | ${s.timeWindow} | ${s.headline}]\n${s.flowPrompt}`)
     .join('\n\n');
@@ -817,21 +869,6 @@ export function VideoStudioHub({
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
-          <div className="relative min-w-[230px]">
-            <KeyRound
-              className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500"
-              aria-hidden="true"
-            />
-            <input
-              type="password"
-              value={sessionGeminiKey}
-              onChange={(e) => setSessionGeminiKey(e.target.value)}
-              placeholder="Optional session Gemini API Key"
-              aria-label="Optional session-only Gemini API key"
-              autoComplete="off"
-              className="w-full rounded-xl border border-white/[0.1] bg-[#0e0e11] py-2 pl-9 pr-3 text-xs text-slate-100 placeholder-slate-500 focus:border-[#d8a84e] focus:outline-none"
-            />
-          </div>
           <a
             href="/downloads/aurelia-3d-cinema-studio-skill.zip"
             download="aurelia-3d-cinema-studio-skill.zip"
@@ -914,6 +951,24 @@ export function VideoStudioHub({
                 />
               </div>
 
+              <div className="space-y-1.5 md:col-span-5">
+                <label htmlFor="film-style" className="text-xs font-medium text-slate-300">
+                  Cinema Style
+                </label>
+                <select
+                  id="film-style"
+                  value={cinemaStyle}
+                  onChange={(e) => setCinemaStyle(e.target.value as CinemaVisualStyle)}
+                  className="w-full rounded-xl border border-white/[0.1] bg-[#0e0e11] px-3 py-2.5 text-sm text-slate-100"
+                >
+                  {CINEMA_STYLE_PRESETS.map((st) => (
+                    <option key={st.id} value={st.id}>
+                      {st.label} — {st.tagline}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
               <div className="space-y-1.5 md:col-span-2">
                 <label htmlFor="film-runtime" className="text-xs font-medium text-slate-300">
                   Target Length
@@ -924,6 +979,7 @@ export function VideoStudioHub({
                   onChange={(e) => setTargetMinutes(Number(e.target.value) as FilmTargetMinutes)}
                   className="w-full rounded-xl border border-white/[0.1] bg-[#0e0e11] px-3 py-2.5 text-sm text-slate-100"
                 >
+                  <option value={0.5}>30 sec (Teaser)</option>
                   <option value={1}>1 min (Pilot)</option>
                   <option value={5}>5 min (Short)</option>
                   <option value={15}>15 min (Mini-Feature)</option>
@@ -1091,6 +1147,18 @@ export function VideoStudioHub({
               </div>
             </div>
           </section>
+
+          {(renderingMaster || certLog.length > 0) && (
+            <section aria-live="polite" className="atelier-surface rounded-2xl border border-white/[0.1] p-4 text-xs text-slate-300">
+              {renderingMaster && <p className="font-semibold text-[#f4dfb4]">Rendering movie… {masterProgress}% (real time — keep this tab open)</p>}
+              {certLog.map((r) => (
+                <p key={r.round}>
+                  Round {r.round}: overall {r.overall} • lowest dimension {r.min} • {r.passed ? 'PASSED ✓' : 'improving…'}
+                </p>
+              ))}
+              <p className="mt-1 text-slate-500">Scores are a pre-render Prompt Director rubric; the downloaded file is a style-graded animatic master. Use the 4K CLI blueprint for final AI footage.</p>
+            </section>
+          )}
 
           {/* PINNED GENERATED VIDEO & DOWNLOAD DECK (Always visible across every Cinema tab!) */}
           {nativeVideoUrl && nativeVideoBlob ? (
@@ -1590,6 +1658,16 @@ export function VideoStudioHub({
                             </span>
                           </button>
 
+                          <button
+                            type="button"
+                            onClick={() => void renderMasterFor([shot], `${blueprint.title} Shot ${shot.shotNumber}`)}
+                            disabled={renderingMaster}
+                            className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-white/[0.12] bg-white/[0.03] px-2.5 py-1.5 text-[11px] font-medium text-slate-200 hover:bg-white/[0.08] disabled:opacity-50"
+                          >
+                            <Download className="h-3 w-3 text-[#d8a84e]" aria-hidden="true" />
+                            <span>Download Clip ($0)</span>
+                          </button>
+
                           {blueprint.shots.length > 1 && (
                             <button
                               type="button"
@@ -1661,11 +1739,20 @@ export function VideoStudioHub({
                     </button>
                     <button
                       type="button"
+                      onClick={() => void renderMasterFor(blueprint.shots, blueprint.title)}
+                      disabled={renderingMaster}
+                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-[#d8a84e] px-4 py-2 text-xs font-semibold text-[#0a0a0c] hover:bg-[#e5bc6c] disabled:opacity-60"
+                    >
+                      <Film className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>{renderingMaster ? `Rendering ${masterProgress}%…` : 'Render & Download Full Movie'}</span>
+                    </button>
+                    <button
+                      type="button"
                       onClick={handleExportBlueprintJson}
-                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-[#d8a84e] px-4 py-2 text-xs font-semibold text-[#0a0a0c] hover:bg-[#e5bc6c]"
+                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-white/[0.12] bg-white/[0.03] px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-white/[0.08]"
                     >
                       <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>Download film_blueprint.json</span>
+                      <span>Export 4K CLI Blueprint (.json)</span>
                     </button>
                   </div>
                 </div>

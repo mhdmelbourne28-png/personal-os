@@ -1142,6 +1142,7 @@ export default function App() {
     prompt: string;
     resolution: FilmResolution | VideoResolution;
     passThreshold: number;
+    cinemaStyle?: string;
     geminiApiKey?: string;
   }): Promise<VideoQualityReport> {
     const activeUser = await ensureSignedIn();
@@ -1160,6 +1161,7 @@ export default function App() {
         prompt: params.prompt,
         resolution: params.resolution,
         passThreshold: params.passThreshold,
+        cinemaStyle: params.cinemaStyle,
       }),
     });
     if (!resp.ok) {
@@ -2357,10 +2359,10 @@ export default function App() {
   });
 
   const sidebarGroups: Array<{ heading: string; tabs: NavTab[] }> = [
-    { heading: 'Command', tabs: ['command', 'assistant', 'workspace'] },
-    { heading: 'Daily OS', tabs: ['reminders', 'health', 'goals'] },
-    { heading: 'Studio & Agents', tabs: ['studio', 'automations', 'skill'] },
+    { heading: 'Today', tabs: ['command', 'reminders', 'health'] },
+    { heading: 'Create', tabs: ['studio', 'assistant'] },
   ];
+  const moreTabs: NavTab[] = ['workspace', 'goals', 'automations', 'skill'];
 
   return (
     <div className="atelier-shell flex min-h-dvh flex-col text-slate-100 md:h-dvh md:flex-row md:overflow-hidden">
@@ -2398,7 +2400,7 @@ export default function App() {
           aria-label="Primary navigation mobile"
           className="scrollbar-none flex gap-1 overflow-x-auto px-3 pb-2.5 md:hidden"
         >
-          {NAV_ITEMS.map(({ id, label, icon: Icon }) => {
+          {NAV_ITEMS.filter(({ id }) => !MOBILE_BOTTOM_TABS.includes(id)).map(({ id, label, icon: Icon }) => {
             const active = activeTab === id;
             return (
               <button
@@ -2449,6 +2451,29 @@ export default function App() {
               </div>
             </div>
           ))}
+          <details className="px-0" open={moreTabs.includes(activeTab)}>
+            <summary className="cursor-pointer px-3 text-[10px] font-semibold uppercase tracking-[0.14em] text-slate-500">
+              More
+            </summary>
+            <div className="mt-1 space-y-0.5">
+              {moreTabs.map((tabId) => {
+                const navItem = NAV_ITEMS.find((item) => item.id === tabId)!;
+                const Icon = navItem.icon;
+                return (
+                  <button
+                    key={tabId}
+                    type="button"
+                    onClick={() => setActiveTab(tabId)}
+                    aria-current={activeTab === tabId ? 'page' : undefined}
+                    className="atelier-nav-btn flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-3 py-2 text-[13px] font-medium"
+                  >
+                    <Icon className="h-4 w-4 shrink-0 text-slate-500" aria-hidden="true" />
+                    <span>{navItem.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </details>
         </nav>
 
         <div className="border-t border-white/[0.08] p-4">

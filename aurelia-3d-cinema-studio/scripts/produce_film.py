@@ -763,7 +763,13 @@ def critique_video_multimodal_gemini(
     defects = list(parsed.get("criticalDefects", [])) + [
         f"[Broadcast QC] {d}" for d in broadcast_qc.get("defects", [])
     ]
-    passed = blended_score >= pass_threshold and len(defects) == 0 and bool(broadcast_qc.get("passed"))
+    min_dim = min((float(v) for v in dims.values()), default=0.0)
+    passed = (
+        blended_score >= pass_threshold
+        and min_dim >= pass_threshold
+        and len(defects) == 0
+        and bool(broadcast_qc.get("passed"))
+    )
     return {
         "overallScore": max(0, min(100, blended_score)),
         "passedStudioGate": passed,
@@ -913,7 +919,7 @@ def run_production_pipeline(
     out_dir: Path,
     resolution: str,
     max_shots: int | None,
-    quality_gate: int = 90,
+    quality_gate: int = 95,
     max_retries: int = 3,
     critic_model: str = "gemini-helium",
 ) -> None:
@@ -1320,6 +1326,16 @@ def run_production_pipeline(
     )
 
 
+CINEMA_STYLE_LOCKS = {
+    "pixar_3d": None,
+    "imax_70mm": "IMAX 70mm large-format cinematic photography shot on 65mm film with fine film grain, immersive anamorphic wide-angle framing, ultra-sharp resolution, 24fps theatrical motion blur, no embedded text.",
+    "ultra_dolby_8k": "8K ultra-high-resolution master with Dolby Vision HDR grade, deep blacks, luminous highlights, wide-gamut Rec.2020 color, razor-sharp micro-detail, 24fps cinematic motion blur, no embedded text.",
+    "arcane_stylized": "Arcane-style painterly stylized 3D with hand-painted brush-stroke textures, bold graphic rim lighting and chromatic neon accents, no embedded text.",
+    "shinkai_anime": "Makoto Shinkai x Studio Ghibli hand-drawn anime look, luminous cloud-filled sky, soft lens flare and bloom, watercolor backgrounds, no embedded text.",
+    "natgeo_8k_doc": "National Geographic 8K documentary realism, sweeping aerial drone cinematography, telephoto compression, natural golden hour light, no embedded text.",
+}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Personal OS 30-Min Pixar 3D Film Pipeline + 100% Lip-Sync + Studio Quality Gate")
     parser.add_argument("--blueprint", type=Path, help="Path to film_blueprint.json exported from Cinema Studio")
@@ -1329,8 +1345,14 @@ def main() -> None:
     parser.add_argument(
         "--quality-gate",
         type=int,
-        default=90,
-        help="Minimum Studio Quality Gate score (0-100, default 90) required before accepting a shot",
+        default=95,
+        help="Minimum score (0-100, default 95) that the overall AND every dimension must reach before accepting a shot",
+    )
+    parser.add_argument(
+        "--cinema-style",
+        choices=sorted(CINEMA_STYLE_LOCKS),
+        default="pixar_3d",
+        help="Visual look: pixar_3d, imax_70mm, ultra_dolby_8k, arcane_stylized, shinkai_anime, natgeo_8k_doc",
     )
     parser.add_argument(
         "--max-retries",
@@ -1358,6 +1380,9 @@ def main() -> None:
     )
     parser.add_argument("--demo-verify", action="store_true", help="Run $0 offline FFmpeg zero-pause, ducking & QC proof")
     args = parser.parse_args()
+    global PIXAR_3D_STYLE_LOCK
+    if CINEMA_STYLE_LOCKS.get(args.cinema_style):
+        PIXAR_3D_STYLE_LOCK = CINEMA_STYLE_LOCKS[args.cinema_style]
 
     if args.demo_verify:
         run_demo_verification(args.out)

@@ -59,6 +59,7 @@ import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
@@ -954,60 +955,69 @@ private fun WatchHealthTab(
         }
     }
 
-    // Live Health Connect & Wake-Up Alert Diagnostics Card
+    // Simplified one-tap Watch & Wake-up setup card
+    var showSetupDetails by remember { mutableStateOf(false) }
+    val missingSteps = buildList {
+        if (!hasPermissions) add("Allow Health Connect read")
+        if (!hasBackgroundPermission) add("Allow background health read")
+        if (!hasNotificationPermission) add("Allow notifications")
+        if (!isIgnoringBatteryOptimizations) add("Set battery to Unrestricted")
+    }
     AtelierCard {
-        Text("LIVE HEALTH CONNECT & WAKE-UP DIAGNOSTICS", color = ChampagneGold, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-        Spacer(Modifier.height(6.dp))
-        DiagnosticStatusRow("Health Connect Core Read", if (hasPermissions) "Granted" else "Missing", hasPermissions)
-        DiagnosticStatusRow("Background Health Read", if (hasBackgroundPermission) "Granted" else "OFF (blocks auto wake)", hasBackgroundPermission)
-        DiagnosticStatusRow("Phone & Watch Notifications", if (hasNotificationPermission) "Allowed" else "Blocked", hasNotificationPermission)
-        DiagnosticStatusRow("Battery Background Mode", if (isIgnoringBatteryOptimizations) "Unrestricted" else "Optimized (delays wake)", isIgnoringBatteryOptimizations)
-        DiagnosticStatusRow(
-            "36h Sleep Sessions Found",
-            "${widgetState.sleepSessionsFound} (${widgetState.sleepOriginLabel})",
-            widgetState.hasRealSleepData,
-        )
+        Text("WATCH & WAKE-UP SETUP", color = ChampagneGold, fontSize = 11.sp, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(6.dp))
         Text(
-            text = widgetState.lastSyncDiagnostic,
-            color = StoneMuted,
-            style = MaterialTheme.typography.bodySmall,
-            lineHeight = 18.sp,
+            text = if (missingSteps.isEmpty()) "All set. Wake-up alerts and watch sync are fully active." else "${missingSteps.size} quick step(s) left: ${missingSteps.first()}",
+            color = if (missingSteps.isEmpty()) EditorialSage else AlabasterInk,
+            style = MaterialTheme.typography.bodyMedium,
         )
-        Spacer(Modifier.height(10.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-            OutlinedButton(
-                onClick = onOpenHealthConnectSettings,
-                modifier = Modifier.weight(1f),
-                border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.5f)),
-            ) {
-                Text("Health Connect", color = ChampagneGold, fontSize = 11.sp)
-            }
-            OutlinedButton(
-                onClick = onOpenBatterySettings,
-                modifier = Modifier.weight(1f),
-                border = BorderStroke(1.dp, ObsidianHairline),
-            ) {
-                Text("Battery Unrestricted", color = AlabasterInk, fontSize = 11.sp)
-            }
-        }
-        if (!hasNotificationPermission) {
-            Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(8.dp))
+        if (missingSteps.isNotEmpty()) {
             Button(
-                onClick = onRequestNotificationPermission,
+                onClick = {
+                    when {
+                        !hasPermissions -> onRequestHealthPermissions()
+                        !hasBackgroundPermission -> onOpenHealthConnectSettings()
+                        !hasNotificationPermission -> onRequestNotificationPermission()
+                        else -> onOpenBatterySettings()
+                    }
+                },
                 modifier = Modifier.fillMaxWidth(),
-                colors = ButtonDefaults.buttonColors(containerColor = EditorialRose, contentColor = ObsidianCanvas),
+                colors = ButtonDefaults.buttonColors(containerColor = ChampagneGold, contentColor = ObsidianCanvas),
             ) {
-                Text("Allow Morning Notifications Now", fontWeight = FontWeight.Bold)
+                Text("Fix next step", fontWeight = FontWeight.Bold)
             }
+        } else if (!widgetState.hasRealSleepData) {
+            Text(
+                text = "No sleep found yet. Open Nothing X once, then tap Sync Watch Now.",
+                color = StoneMuted,
+                fontSize = 12.sp,
+            )
         }
         Spacer(Modifier.height(6.dp))
-        Text(
-            text = "Nothing Watch checklist: Open Nothing X -> Profile -> Third-Party Apps / Health Connect -> toggle Sleep, Heart Rate, and Steps ON.",
-            color = StoneMuted,
-            fontSize = 11.sp,
-            lineHeight = 16.sp,
-        )
+        TextButton(onClick = { showSetupDetails = !showSetupDetails }) {
+            Text(if (showSetupDetails) "Hide details" else "Show details", color = ChampagneGold, fontSize = 11.sp)
+        }
+        if (showSetupDetails) {
+            DiagnosticStatusRow("Health Connect Core Read", if (hasPermissions) "Granted" else "Missing", hasPermissions)
+            DiagnosticStatusRow("Background Health Read", if (hasBackgroundPermission) "Granted" else "OFF (blocks auto wake)", hasBackgroundPermission)
+            DiagnosticStatusRow("Notifications", if (hasNotificationPermission) "Allowed" else "Blocked", hasNotificationPermission)
+            DiagnosticStatusRow("Battery Background Mode", if (isIgnoringBatteryOptimizations) "Unrestricted" else "Optimized (delays wake)", isIgnoringBatteryOptimizations)
+            DiagnosticStatusRow(
+                "36h Sleep Sessions Found",
+                "${widgetState.sleepSessionsFound} (${widgetState.sleepOriginLabel})",
+                widgetState.hasRealSleepData,
+            )
+            Spacer(Modifier.height(6.dp))
+            Text(text = widgetState.lastSyncDiagnostic, color = StoneMuted, style = MaterialTheme.typography.bodySmall, lineHeight = 18.sp)
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = "Nothing Watch: Nothing X -> Profile -> Third-Party Apps / Health Connect -> turn Sleep, Heart Rate, Steps ON.",
+                color = StoneMuted,
+                fontSize = 11.sp,
+                lineHeight = 16.sp,
+            )
+        }
     }
 
     // Guaranteed Morning Backup Alert Card (so Nothing X sync lag never skips your morning ritual)

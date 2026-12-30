@@ -273,3 +273,13 @@ python3 scripts/produce_film.py \
   95% of hard failures on the first attempt.
 - **Check exact audio stream presence when chaining Omni segments:** Confirm every extended segment
   retained clean `48 kHz` audio before running final sidechain ducking.
+
+## v1.1 Upgrades (read this first)
+
+1. **Gate is 95 on EVERY dimension**, not just the average. A film passes only when overall >= 95 AND the lowest of the 8 dimensions >= 95 AND no defects. Default `--quality-gate 95`.
+2. **Cinema styles** (`--cinema-style`): `pixar_3d`, `imax_70mm`, `ultra_dolby_8k` (8K + Dolby Vision, beyond IMAX), `arcane_stylized`, `shinkai_anime`, `natgeo_8k_doc`. Style lock replaces the Pixar lock in every prompt and every character turnaround. Pick the style BEFORE generating character sheets.
+3. **No API key needed for the browser tier.** The app runs a $0 Prompt Director loop: audit -> append the fix clauses -> re-audit until all dimensions pass -> certified clauses are merged into the style lock -> render a downloadable movie master in the browser (real-time recording).
+4. **Be honest about tiers.** Browser master = style-graded animatic with subtitles and a ducked score (score is a pre-render rubric, not a measurement of footage). Final AI footage needs the CLI pipeline with a Gemini key (Omni 1.2) producing the 4K master.
+5. **30-second teaser runtime** exists (`targetMinutes=0.5`); act ranges are formatted mm:ss.
+6. Recommended next upgrades: real TTS voices in the browser master, first/last-frame continuity between shots, animatic gate before paid renders, per-shot audits, contact-sheet critic, independent second critic model, Drive/YouTube upload, background rendering for long films.
+

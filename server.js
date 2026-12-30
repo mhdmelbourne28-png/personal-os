@@ -2385,7 +2385,7 @@ app.post('/api/studio/film/blueprint', requireFirebaseAuth, async (req, res) => 
   if (!idea) {
     return res.status(400).json({ error: 'Please provide a film idea or story premise.' });
   }
-  const targetMinutes = [1, 5, 15, 30].includes(Number(req.body?.targetMinutes))
+  const targetMinutes = [0.5, 1, 5, 15, 30].includes(Number(req.body?.targetMinutes))
     ? Number(req.body?.targetMinutes)
     : 30;
   const resolution = req.body?.resolution === '4k' ? '4k' : '1080p';
@@ -2801,114 +2801,152 @@ async function auditVideoBroadcastSignalsNode(videoPath, expectAudio = true) {
   }
 }
 
+const CINEMA_STYLE_AUDIT = {
+  pixar_3d: [
+    [/pixar|3d cgi/, 'Pixar-quality 3D CGI animated feature film look'],
+    [/subsurface/, 'physically based subsurface skin scattering'],
+    [/catchlight/, 'luminous eye catchlights'],
+    [/cloth simulation|woven/, 'finely woven cloth simulation'],
+  ],
+  imax_70mm: [
+    [/imax/, 'IMAX 70mm large-format cinematic photography'],
+    [/65mm|70mm film|film grain/, 'shot on 65mm film with fine organic film grain'],
+    [/anamorphic|wide-angle/, 'immersive anamorphic wide-angle framing'],
+    [/ultra-sharp|resolution/, 'ultra-sharp 8K-equivalent resolution'],
+  ],
+  ultra_dolby_8k: [
+    [/8k/, '8K ultra-high-resolution master'],
+    [/dolby vision|hdr/, 'Dolby Vision HDR grade with deep blacks and luminous highlights'],
+    [/wide color|rec\.?\s?2020/, 'wide-gamut Rec.2020 color science'],
+    [/micro-detail|texture/, 'razor-sharp micro-detail texture'],
+  ],
+  arcane_stylized: [
+    [/arcane|painterly/, 'Arcane-style painterly stylized 3D look'],
+    [/hand-painted|brush/, 'hand-painted brush-stroke textures'],
+    [/rim light|neon|chromatic/, 'bold graphic rim lighting with chromatic accents'],
+    [/stylized/, 'stylized stage-like compositions'],
+  ],
+  shinkai_anime: [
+    [/shinkai|ghibli/, 'Makoto Shinkai x Studio Ghibli hand-drawn anime look'],
+    [/sky|cloud/, 'luminous cloud-filled skies'],
+    [/lens flare|bloom/, 'soft lens flare and bloom'],
+    [/watercolor|painted background/, 'watercolor painted backgrounds'],
+  ],
+  natgeo_8k_doc: [
+    [/natgeo|national geographic|documentary/, 'National Geographic 8K documentary realism'],
+    [/aerial|drone/, 'sweeping aerial drone cinematography'],
+    [/telephoto|long lens/, 'telephoto long-lens compression'],
+    [/natural light|golden hour/, 'natural golden hour light'],
+  ],
+};
+
+const SHARED_AUDIT_GROUPS = {
+  characterConsistency: [
+    [/turnaround|reference sheet/, 'Lock each character to a turnaround reference sheet'],
+    [/visual dna|costume invariant/, 'keep the exact visual DNA and costume invariants in every frame'],
+    [/identity locked|consistent identity/, 'identity locked and consistent across all shots'],
+    [/silhouette/, 'preserve a distinctive recognizable silhouette'],
+  ],
+  motionPhysics: [
+    [/dolly|crane|tracking|orbit|push-in|steadycam/, 'one continuous slow dolly push-in camera path'],
+    [/24\s?fps|motion blur/, 'natural 24fps cinematic motion blur'],
+    [/zero[- ]flicker|temporal/, 'zero-flicker temporal coherence'],
+    [/physics|weight/, 'grounded motion physics with believable weight'],
+  ],
+  cinematography: [
+    [/rim light|three-point|backlight/, 'motivated three-point rim light'],
+    [/volumetric|god-ray/, 'volumetric atmospheric god-rays'],
+    [/composition|rule of thirds|framing/, 'balanced rule-of-thirds composition and framing'],
+    [/color script|palette|golden hour/, 'deliberate color script palette'],
+  ],
+  emotionalActing: [
+    [/micro-facial|micro-expression/, 'subtle micro-facial acting beats'],
+    [/eye-?line|gaze/, 'steady purposeful eye-line and gaze'],
+    [/brow|breath/, 'brow lift and gentle breathing'],
+    [/expressive|emotion/, 'expressive emotional performance'],
+  ],
+  zeroPauseAudio: [
+    [/zero (dead )?pause|no pause/, 'zero dead pauses at clip start and end'],
+    [/silenceremove|frame 1/, 'motion starts on frame 1 with silenceremove trimmed dialogue'],
+    [/seamless|continuous/, 'seamless continuous pacing'],
+    [/cut on action/, 'cut on action between shots'],
+  ],
+  bgmDuckingBalance: [
+    [/duck|sidechain/, 'sidechain ducking of the score under dialogue'],
+    [/fade-in/, 'clean score fade-in'],
+    [/fade-out/, 'smooth score fade-out'],
+    [/-14 lufs/, 'mastered at -14 LUFS'],
+  ],
+  youtubeHookRetention: [
+    [/hook/, 'a dramatic visual hook'],
+    [/first 3|opening/, 'in the first 3 seconds of the opening'],
+    [/retention|contrast/, 'high-contrast retention-optimized imagery'],
+    [/reveal|finale|teaser/, 'ending on a memorable reveal'],
+  ],
+};
+
 function buildDeterministicQualityAudit({
   prompt,
   target,
   resolution = '1080p',
   broadcastQc,
-  passThreshold = 90,
+  passThreshold = 95,
+  cinemaStyle = 'pixar_3d',
+  hasMeasuredVideo = false,
 }) {
   const lower = String(prompt || '').toLowerCase();
-  const hasPixarLook = /pixar|subsurface|eye catchlight|3d cgi|animated feature|anamorphic/.test(lower);
-  const hasCharLock = /reference sheet|turnaround|consistent|visual dna|exact character/.test(lower);
-  const hasCameraMotion = /dolly|crane|tracking|orbit|pan|push-in|steadycam|sweeping|camera/.test(lower);
-  const hasLighting = /volumetric|rim light|god-ray|golden hour|chiaroscuro|backlight|ambient/.test(lower);
-  const hasActing = /express|emotion|eyes|gaze|smile|tears|resolve|serene|determined/.test(lower);
-  const hasZeroPause = /zero pause|no pause|continuous|tight pacing|silenceremove|seamless/.test(lower);
-  const hasDucking = /duck|fade-in|fade-out|sidechain|-14 lufs|orchestral/.test(lower);
-  const hasHook = /hook|opening|reveal|teaser|finale|youtube|dramatic/.test(lower);
-
-  const dims = {
-    characterConsistency: hasCharLock ? 93 : target === 'lord_shiva_featured' ? 88 : 74,
-    pixar3dLookDev: hasPixarLook ? 94 : target === 'lord_shiva_featured' ? 89 : 76,
-    motionPhysics: hasCameraMotion ? 91 : target === 'lord_shiva_featured' ? 86 : 78,
-    cinematography: hasLighting && hasCameraMotion ? 94 : hasLighting ? 87 : 79,
-    emotionalActing: hasActing ? 92 : 77,
-    zeroPauseAudio:
-      broadcastQc.silenceSegments === 0
-        ? hasZeroPause
-          ? 96
-          : 89
-        : Math.max(62, 85 - broadcastQc.silenceSegments * 10),
-    bgmDuckingBalance: hasDucking ? 95 : 84,
-    youtubeHookRetention: hasHook && resolution !== '720p' ? 93 : 85,
-  };
-
-  const avgDims = Math.round(
-    Object.values(dims).reduce((sum, n) => sum + n, 0) / Object.keys(dims).length
-  );
-  const overallScore = Math.max(
-    0,
-    Math.min(100, Math.round(avgDims * 0.8 + broadcastQc.broadcastScore * 0.2))
-  );
-
+  const styleKey = CINEMA_STYLE_AUDIT[cinemaStyle] ? cinemaStyle : 'pixar_3d';
+  const groups = { ...SHARED_AUDIT_GROUPS, pixar3dLookDev: CINEMA_STYLE_AUDIT[styleKey] };
+  const dims = {};
+  const missing = {};
+  const appliedFixClauses = [];
+  for (const [dim, list] of Object.entries(groups)) {
+    const misses = list.filter(([re]) => !re.test(lower));
+    missing[dim] = misses.map(([, clause]) => clause);
+    dims[dim] = Math.min(98, 70 + Math.round((28 * (list.length - misses.length)) / list.length));
+    misses.forEach(([, clause]) => appliedFixClauses.push(clause));
+  }
+  if (broadcastQc.silenceSegments > 0) {
+    dims.zeroPauseAudio = Math.max(62, dims.zeroPauseAudio - broadcastQc.silenceSegments * 10);
+  }
+  const avgDims = Math.round(Object.values(dims).reduce((s, n) => s + n, 0) / Object.keys(dims).length);
+  const overallScore = hasMeasuredVideo
+    ? Math.max(0, Math.min(100, Math.round(avgDims * 0.8 + broadcastQc.broadcastScore * 0.2)))
+    : avgDims;
+  const minDimensionScore = Math.min(...Object.values(dims));
   const criticalDefects = [...(broadcastQc.defects || [])];
-  const actionableCorrections = [];
-
-  if (!hasCharLock) {
-    actionableCorrections.push(
-      'Attach locked 3D character turnaround sheet references (up to 6 images in Omni 1.2) and specify exact costume/silhouette invariants to eliminate VBench subject drift.'
-    );
-  }
-  if (!hasPixarLook) {
-    actionableCorrections.push(
-      'Inject Pixar 3D Look-Dev anchor: physically based subsurface skin scattering, luminous specular eye catchlights, micro-woven cloth sim, and 24fps anamorphic depth of field.'
-    );
-  }
-  if (!hasCameraMotion || !hasLighting) {
-    actionableCorrections.push(
-      'Specify motivated three-point rim lighting, volumetric atmospheric depth, and a single continuous slow dolly/orbit camera path to prevent temporal flicker.'
-    );
-  }
-  if (!hasActing) {
-    actionableCorrections.push(
-      'Direct micro-facial acting beats (brow lift, steady eye-line, subtle breathing) so close-ups feel theatrical instead of static.'
-    );
-  }
-  if (!hasZeroPause || broadcastQc.silenceSegments > 0) {
-    actionableCorrections.push(
-      'Enforce zero-pause boundary pacing: start motion on Frame 1, trim TTS leading/trailing silence (>180ms) with FFmpeg silenceremove, and cut directly on action.'
-    );
-  }
-  if (!hasDucking) {
-    actionableCorrections.push(
-      'Route Lyria 4 instrumental score through FFmpeg broadcast sidechain ducking (110ms attack, 580ms release, -14 to -18 dB dip under dialogue) with clean intro fade-in and outro fade-out at -14 LUFS.'
-    );
-  }
-  if (resolution === '720p' || broadcastQc.width < 1920) {
-    actionableCorrections.push(
-      'Export final channel master at 1920x1080 (1080p) or 3840x2160 (4K) @ 24fps H.264 High Profile CRF 18 so YouTube assigns VP9/AV1 high-bitrate encoding.'
-    );
-  }
-
-  const enhancementSuffix = [
-    'Pixar-quality 3D CGI animated feature film frame with physically based subsurface skin scattering, luminous eye catchlights, finely woven cloth simulation, volumetric god-rays, and 24fps theatrical anamorphic depth of field.',
-    'Keep exact character identity and costume invariants locked across every frame with smooth zero-flicker motion physics and expressive micro-facial acting.',
-    'Begin dramatic visual hook immediately on frame 1 with zero dead pauses, smooth slow dolly-in cinematography, and clean dynamic headroom for orchestral BGM fade-in, dialogue sidechain ducking, and smooth fade-out at -14 LUFS.',
-  ].join(' ');
-
-  const baseTrimmed = String(prompt || 'Cinematic 3D animated epic').trim();
-  const enhancedPrompt = hasPixarLook && hasCharLock
-    ? `${baseTrimmed} Refined for studio gate: sharpen eye catchlights, eliminate any micro-flicker, lock 24fps continuous camera motion, and maximize first-3-second YouTube visual hook contrast.`
-    : `${baseTrimmed}. ${enhancementSuffix}`.slice(0, 1450);
-
-  const omniEditInstruction =
-    'Preserve composition and character identity while upgrading skin subsurface lighting, luminous eye catchlights, smoother 24fps motion physics, richer volumetric rim light, and zero black or frozen frames for theatrical YouTube mastering.';
-
-  const passedStudioGate = overallScore >= passThreshold && criticalDefects.length === 0 && broadcastQc.passed;
+  const actionableCorrections = Object.entries(missing)
+    .filter(([, arr]) => arr.length)
+    .map(([dim, arr]) => `${dim}: add ${arr.join('; ')}.`);
+  const uniqueFix = [...new Set(appliedFixClauses)];
+  const enhancedPrompt = uniqueFix.length
+    ? `${String(prompt || '').trim()} ${uniqueFix.join(', ')}.`.slice(0, 5800)
+    : String(prompt || '').trim();
+  const passedStudioGate =
+    overallScore >= passThreshold &&
+    minDimensionScore >= passThreshold &&
+    criticalDefects.length === 0 &&
+    (hasMeasuredVideo ? broadcastQc.passed : true);
 
   return {
-    criticMode: 'deterministic_broadcast',
-    rubric: 'VBench-2.0 + Pixar Studio 8-Dimension + FFmpeg Broadcast QC',
+    criticMode: hasMeasuredVideo ? 'deterministic_broadcast' : 'prompt_director_rubric',
+    rubric: hasMeasuredVideo
+      ? 'VBench-2.0 + Studio 8-Dimension + FFmpeg Broadcast QC'
+      : 'Prompt Director Rubric (pre-render, 8 dimensions)',
     target,
+    cinemaStyle: styleKey,
     overallScore,
+    minDimensionScore,
+    requireAllDimensions: true,
     passThreshold,
     passedStudioGate,
     dimensions: dims,
     broadcastQc,
     criticalDefects,
     actionableCorrections,
-    omniEditInstruction,
+    appliedFixClauses: uniqueFix,
+    omniEditInstruction:
+      'Preserve composition and character identity while upgrading lighting, eye catchlights, 24fps motion physics, and zero black or frozen frames.',
     enhancedPrompt,
   };
 }
@@ -2997,7 +3035,8 @@ async function critiqueVideoWithGemini(client, { videoPath, prompt, target, broa
 
 app.post('/api/studio/video/evaluate', requireFirebaseAuth, async (req, res) => {
   const target = req.body?.target === 'lord_shiva_featured' ? 'lord_shiva_featured' : 'custom_prompt';
-  const passThreshold = Math.max(75, Math.min(98, Math.round(Number(req.body?.passThreshold) || 90)));
+  const passThreshold = Math.max(80, Math.min(99, Math.round(Number(req.body?.passThreshold) || 95)));
+  const cinemaStyle = String(req.body?.cinemaStyle || 'pixar_3d');
   const resolution = req.body?.resolution === '4k' ? '4k' : req.body?.resolution === '720p' ? '720p' : '1080p';
   const prompt = String(
     req.body?.prompt ||
@@ -3006,7 +3045,7 @@ app.post('/api/studio/video/evaluate', requireFirebaseAuth, async (req, res) => 
         : '')
   )
     .trim()
-    .slice(0, 1800);
+    .slice(0, 6000);
 
   if (!prompt) {
     return res.status(400).json({ error: 'Provide a video prompt or select the Lord Shiva teaser to evaluate.' });
@@ -3024,6 +3063,8 @@ app.post('/api/studio/video/evaluate', requireFirebaseAuth, async (req, res) => 
         resolution,
         broadcastQc,
         passThreshold,
+        cinemaStyle,
+        hasMeasuredVideo: Boolean(videoPath),
       })
     );
   }
@@ -3046,6 +3087,8 @@ app.post('/api/studio/video/evaluate', requireFirebaseAuth, async (req, res) => 
         resolution,
         broadcastQc,
         passThreshold,
+        cinemaStyle,
+        hasMeasuredVideo: Boolean(videoPath),
       })
     );
   }
@@ -3153,6 +3196,7 @@ app.post('/api/studio/video/enhance-loop', requireFirebaseAuth, async (req, res)
           resolution,
           broadcastQc,
           passThreshold,
+          hasMeasuredVideo: true,
         });
       }
 

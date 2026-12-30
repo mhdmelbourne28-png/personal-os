@@ -1,4 +1,4 @@
-const CACHE_NAME = 'aurelia-os-shell-v4';
+const CACHE_NAME = 'aurelia-os-shell-v5';
 const APP_SHELL = ['/', '/manifest.webmanifest', '/icons/icon.svg', '/icons/icon-192.png'];
 
 self.addEventListener('install', (event) => {

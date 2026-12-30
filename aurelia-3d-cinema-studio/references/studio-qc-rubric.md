@@ -108,3 +108,7 @@ Round r (1..max_retries):
 | Mouth doesn't match target language | Switch shot to tight 3/4 medium close-up | Keep speaking face filling >= 22% of frame width, unobstructed by hair/shadows, reduce simultaneous action, enforce verbatim target-language phonetic line. |
 | Freeze stall at end of clip | Trim & re-time (`silenceremove` + exact duration) | Trim dead tail frames or shorten shot `durationSeconds` to match `D_speech + 0.35s` so cut lands right on emotional beat. |
 | Unwanted embedded text/subtitles | Full R2V regeneration | Explicitly add negative directive: *"Zero on-screen text, zero captions, zero logos, zero floating letters."* |
+
+
+## v1.1 Gate
+Pass = overall >= 95 AND min(dimension) >= 95 AND zero critical defects AND broadcast QC passed. Judge style fidelity against the chosen `--cinema-style`, not Pixar by default.

@@ -548,7 +548,7 @@ test('Aurelia OS brand parity, Smart Daily To-Do carry-over, Android scroll-lock
   assert.match(cssSrc, /background-attachment:\s*scroll;/);
   assert.match(cssSrc, /dialog:modal\s*\{\s*overscroll-behavior:\s*contain;/);
   assert.match(cssSrc, /dialog::backdrop\s*\{[\s\S]*overscroll-behavior:\s*contain;/);
-  assert.match(swSrc, /aurelia-os-shell-v4/);
+  assert.match(swSrc, /aurelia-os-shell-v5/);
   assert.equal(manifest.orientation, 'any');
 
   // Desktop PC standalone app & 1-click launchers
@@ -617,3 +617,18 @@ test('Gmail true unread sync, Nothing Watch 36h stitching + Cloud Bridge (v2.2.0
 });
 
 
+
+test('Cinema Studio v1.1: styles, 30s runtime, 95 all-dimension gate, movie master download, no key UI', () => {
+  const pipe = fs.readFileSync(path.join(ROOT, 'src/services/cinemaPipeline.ts'), 'utf8');
+  const hub = fs.readFileSync(path.join(ROOT, 'src/components/VideoStudioHub.tsx'), 'utf8');
+  const srv = fs.readFileSync(path.join(ROOT, 'server.js'), 'utf8');
+  for (const id of ['pixar_3d', 'imax_70mm', 'ultra_dolby_8k', 'arcane_stylized', 'shinkai_anime', 'natgeo_8k_doc']) {
+    assert.ok(pipe.includes(id), id);
+    assert.ok(srv.includes(id), id);
+  }
+  assert.match(pipe, /0\.5 \| 1 \| 5 \| 15 \| 30/);
+  assert.match(srv, /minDimensionScore >= passThreshold/);
+  assert.match(hub, /renderBlueprintMovieMaster/);
+  assert.match(hub, /Render & Download Full Movie/);
+  assert.ok(!hub.includes('Optional session Gemini API Key'));
+});

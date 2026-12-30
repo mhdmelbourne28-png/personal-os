@@ -1,4 +1,4 @@
-export type FilmTargetMinutes = 1 | 5 | 15 | 30;
+export type FilmTargetMinutes = 0.5 | 1 | 5 | 15 | 30;
 export type FilmResolution = '1080p' | '4k';
 export type LipSyncMode = 'native_omni_av' | 'tts_neural_lipsync';
 export type DurationAdjustMode = 'auto_split_cuts' | 'auto_extend_chain' | 'manual';
@@ -128,6 +128,7 @@ export interface FeatureFilmBlueprint {
   durationAdjustMode: DurationAdjustMode;
   engineMode: 'gemini' | 'atelier_architect';
   styleLock: string;
+  cinemaStyle?: CinemaVisualStyle;
   researchBrief: {
     culturalHistoricalNotes: string[];
     visualWorldNotes: string[];
@@ -395,7 +396,7 @@ export const CINEMA_PRESETS: CinemaPreset[] = [
   },
 ];
 
-export function buildLocalFilmBlueprint(
+function buildBaseFilmBlueprint(
   rawIdea: string,
   targetMinutes: FilmTargetMinutes = 30,
   resolution: FilmResolution = '1080p',
@@ -1095,13 +1096,17 @@ export interface BroadcastSignalQc {
 }
 
 export interface VideoQualityReport {
-  criticMode: 'gemini_multimodal_video' | 'gemini_prompt_director' | 'deterministic_broadcast';
+  criticMode: 'gemini_multimodal_video' | 'gemini_prompt_director' | 'deterministic_broadcast' | 'prompt_director_rubric';
   criticModel?: string;
   rubric: string;
   target: string;
   overallScore: number;
   passThreshold: number;
   passedStudioGate: boolean;
+  minDimensionScore?: number;
+  requireAllDimensions?: boolean;
+  appliedFixClauses?: string[];
+  cinemaStyle?: string;
   dimensions: VideoQualityDimensions;
   broadcastQc: BroadcastSignalQc;
   criticalDefects: string[];
@@ -1138,7 +1143,7 @@ export const QUALITY_DIMENSION_META: Array<{
   benchmarkSource: string;
 }> = [
   { key: 'characterConsistency', label: 'Character Consistency', benchmarkSource: 'VBench-2.0 Subject Lock' },
-  { key: 'pixar3dLookDev', label: 'Pixar 3D Look-Dev', benchmarkSource: 'VBench Aesthetic + Imaging' },
+  { key: 'pixar3dLookDev', label: 'Style Look-Dev', benchmarkSource: 'VBench Aesthetic + Imaging' },
   { key: 'motionPhysics', label: 'Motion & Physics', benchmarkSource: 'VBench Motion Smoothness' },
   { key: 'cinematography', label: 'Cinematography & Light', benchmarkSource: '24fps Theatrical Framing' },
   { key: 'emotionalActing', label: 'Emotional Acting', benchmarkSource: 'Micro-Facial Storytelling' },
@@ -1182,3 +1187,140 @@ export const VIDEO_QC_PLATFORM_BENCHMARKS: Array<{
     integrationStatus: 'Optional Archive Companion',
   },
 ];
+
+export type CinemaVisualStyle =
+  | 'pixar_3d'
+  | 'imax_70mm'
+  | 'ultra_dolby_8k'
+  | 'arcane_stylized'
+  | 'shinkai_anime'
+  | 'natgeo_8k_doc';
+
+export interface CinemaStylePreset {
+  id: CinemaVisualStyle;
+  label: string;
+  tagline: string;
+  styleLock: string;
+  shotDescriptor: string;
+}
+
+export const CINEMA_STYLE_PRESETS: CinemaStylePreset[] = [
+  {
+    id: 'pixar_3d',
+    label: 'Pixar 3D Animation',
+    tagline: 'Warm, expressive studio-grade 3D CGI',
+    styleLock: PIXAR_3D_STYLE_LOCK,
+    shotDescriptor: 'Pixar-quality 3D CGI animated',
+  },
+  {
+    id: 'imax_70mm',
+    label: 'IMAX 70mm Epic',
+    tagline: 'Giant-screen large-format film photography',
+    styleLock:
+      'IMAX 70mm large-format cinematic photography shot on 65mm film with fine organic film grain, immersive anamorphic wide-angle framing, ultra-sharp resolution, volumetric atmosphere, 24fps theatrical motion blur, no embedded text.',
+    shotDescriptor: 'IMAX 70mm large-format cinematic',
+  },
+  {
+    id: 'ultra_dolby_8k',
+    label: '8K Dolby Vision (Beyond IMAX)',
+    tagline: 'Highest fidelity: 8K, HDR, wide-gamut color',
+    styleLock:
+      '8K ultra-high-resolution master with Dolby Vision HDR grade, deep blacks and luminous highlights, wide-gamut Rec.2020 color science, razor-sharp micro-detail texture, 24fps cinematic motion blur, no embedded text.',
+    shotDescriptor: '8K Dolby Vision HDR cinematic',
+  },
+  {
+    id: 'arcane_stylized',
+    label: 'Arcane / Spider-Verse Painterly',
+    tagline: 'Hand-painted stylized 3D with graphic lighting',
+    styleLock:
+      'Arcane-style painterly stylized 3D look with hand-painted brush-stroke textures, bold graphic rim lighting with chromatic neon accents, stylized stage-like compositions, no embedded text.',
+    shotDescriptor: 'Arcane-style painterly stylized 3D',
+  },
+  {
+    id: 'shinkai_anime',
+    label: 'Shinkai / Ghibli Anime',
+    tagline: 'Luminous hand-drawn anime skies',
+    styleLock:
+      'Makoto Shinkai x Studio Ghibli hand-drawn anime look with luminous cloud-filled sky, soft lens flare and bloom, watercolor painted backgrounds, no embedded text.',
+    shotDescriptor: 'Shinkai-Ghibli hand-drawn anime',
+  },
+  {
+    id: 'natgeo_8k_doc',
+    label: 'NatGeo 8K Documentary',
+    tagline: 'Photoreal nature and aerial realism',
+    styleLock:
+      'National Geographic 8K documentary realism with sweeping aerial drone cinematography, telephoto long-lens compression, natural golden hour light, no embedded text.',
+    shotDescriptor: 'National Geographic 8K documentary',
+  },
+];
+
+export function getCinemaStylePreset(id?: string): CinemaStylePreset {
+  return CINEMA_STYLE_PRESETS.find((p) => p.id === id) || CINEMA_STYLE_PRESETS[0];
+}
+
+export function formatRuntimeLabel(minutes: number): string {
+  return minutes < 1 ? `${Math.round(minutes * 60)}-Second` : `${minutes}-Minute`;
+}
+
+function mmss(totalSeconds: number): string {
+  const m = Math.floor(totalSeconds / 60);
+  const sec = Math.round(totalSeconds % 60);
+  return `${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}`;
+}
+
+export function buildLocalFilmBlueprint(
+  rawIdea: string,
+  targetMinutes: FilmTargetMinutes = 30,
+  resolution: FilmResolution = '1080p',
+  options: {
+    languageCode?: string;
+    languageName?: string;
+    lipSyncMode?: LipSyncMode;
+    durationAdjustMode?: DurationAdjustMode;
+    cinemaStyle?: CinemaVisualStyle;
+  } = {}
+): FeatureFilmBlueprint {
+  const base = buildBaseFilmBlueprint(rawIdea, targetMinutes, resolution, options);
+  const style = getCinemaStylePreset(options.cinemaStyle);
+  const swap = (text: string) =>
+    text.replace(/Pixar[- ](?:grade|quality|style)\s+3D(?: CGI)?(?: animated)?/gi, style.shotDescriptor);
+
+  let shots = base.shots;
+  if (targetMinutes < 1) {
+    const kept: FilmShot[] = [];
+    let total = 0;
+    for (const shot of shots) {
+      if (total >= targetMinutes * 60 - 2) break;
+      kept.push(shot);
+      total += shot.durationSeconds;
+    }
+    shots = kept.length ? kept : shots.slice(0, 3);
+  }
+  shots = shots.map((shot) => ({ ...shot, visualPrompt: swap(shot.visualPrompt) }));
+
+  let acts = base.acts;
+  if (targetMinutes < 1) {
+    let cursor = 0;
+    acts = base.acts.map((act) => {
+      const secs = shots.filter((sh) => sh.act === act.actNumber).reduce((n, sh) => n + sh.durationSeconds, 0);
+      const range = `${mmss(cursor)} – ${mmss(cursor + secs)}`;
+      cursor += secs;
+      return { ...act, timeRange: range, shotCount: shots.filter((sh) => sh.act === act.actNumber).length };
+    });
+  }
+
+  const runtimeLabel = formatRuntimeLabel(targetMinutes);
+  const title = base.title.replace(/\d+(?:\.\d+)?-Min(?:ute)? 3D Feature/, `${runtimeLabel} ${style.label}`);
+  return {
+    ...base,
+    title,
+    cinemaStyle: style.id,
+    styleLock: style.styleLock,
+    acts,
+    shots,
+    characters: base.characters.map((c) => ({
+      ...c,
+      turnaroundPrompt: c.turnaroundPrompt.split(PIXAR_3D_STYLE_LOCK).join(style.styleLock),
+    })),
+  };
+}
