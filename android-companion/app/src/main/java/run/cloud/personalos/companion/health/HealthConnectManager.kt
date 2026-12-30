@@ -1,6 +1,7 @@
 package run.cloud.personalos.companion.health
 
 import android.content.Context
+import android.content.Intent
 import androidx.health.connect.client.HealthConnectClient
 import androidx.health.connect.client.HealthConnectFeatures
 import androidx.health.connect.client.permission.HealthPermission
@@ -10,6 +11,8 @@ import androidx.health.connect.client.records.StepsRecord
 import androidx.health.connect.client.request.AggregateRequest
 import androidx.health.connect.client.request.ReadRecordsRequest
 import androidx.health.connect.client.time.TimeRangeFilter
+import run.cloud.personalos.companion.model.SleepSessionStitcher
+import run.cloud.personalos.companion.model.SleepWindow
 import run.cloud.personalos.companion.model.WatchBiometricSnapshot
 import java.time.Duration
 import java.time.Instant
@@ -26,9 +29,9 @@ enum class HealthConnectAvailability {
  * Official Android Health Connect reader for Nothing Smartwatch metrics
  * (Nothing Smartwatch -> Nothing X -> Android Health Connect).
  *
- * Uses SleepSessionRecord.endTime as the user's exact wake-up timestamp and
- * StepsRecord.COUNT_TOTAL via aggregate() to avoid double counting.
- * Legacy Google Fit APIs are deprecated and never used.
+ * Uses a 36-hour lookback + multi-segment SleepSessionStitcher so fragmented overnight
+ * sessions from Nothing X aggregate accurately, and NEVER fabricates fake 7.2h sleep
+ * when Health Connect contains zero sleep sessions.
  */
 class HealthConnectManager(private val context: Context) {
 
@@ -56,6 +59,10 @@ class HealthConnectManager(private val context: Context) {
         ) == HealthConnectFeatures.FEATURE_STATUS_AVAILABLE
     }
 
+    fun buildHealthConnectSettingsIntent(): Intent {
+        return Intent(HealthConnectClient.ACTION_HEALTH_CONNECT_SETTINGS)
+    }
+
     suspend fun getGrantedPermissions(): Set<String> {
         val client = clientOrNull() ?: return emptySet()
         return runCatching { client.permissionController.getGrantedPermissions() }
@@ -67,53 +74,74 @@ class HealthConnectManager(private val context: Context) {
         return granted.containsAll(CORE_PERMISSIONS)
     }
 
+    suspend fun hasBackgroundReadPermission(): Boolean {
+        if (!isBackgroundReadSupported()) return true
+        val granted = getGrantedPermissions()
+        return granted.contains(HealthPermission.PERMISSION_READ_HEALTH_DATA_IN_BACKGROUND)
+    }
+
     suspend fun readLatestWatchSnapshot(
         zoneId: ZoneId = ZoneId.systemDefault(),
     ): WatchBiometricSnapshot? {
         val client = clientOrNull() ?: return null
-        if (!hasCorePermissions()) return null
+        val granted = getGrantedPermissions()
+        if (!granted.containsAll(CORE_PERMISSIONS)) return null
+
+        val hasBgPerm = !isBackgroundReadSupported() ||
+            granted.contains(HealthPermission.PERMISSION_READ_HEALTH_DATA_IN_BACKGROUND)
 
         val now = Instant.now()
         val today = LocalDate.now(zoneId)
         val startOfDay = today.atStartOfDay(zoneId).toInstant()
-        val sleepLookbackStart = now.minus(Duration.ofHours(20))
+        val sleepLookbackStart = now.minus(Duration.ofHours(36))
+        var readError: String? = null
 
-        // 1. Read SleepSessionRecords to detect wake-up endTime and total nightly sleep duration
-        val sleepResp = runCatching {
+        // 1. Read SleepSessionRecords over 36h and stitch multi-segment overnight sleep
+        val sleepResult = runCatching {
             client.readRecords(
                 ReadRecordsRequest(
                     recordType = SleepSessionRecord::class,
                     timeRangeFilter = TimeRangeFilter.between(sleepLookbackStart, now),
                 )
             )
-        }.getOrNull()
-
-        val latestSleep = sleepResp?.records?.maxByOrNull { it.endTime }
-        val sleepHours = if (latestSleep != null) {
-            (Duration.between(latestSleep.startTime, latestSleep.endTime).toMinutes() / 60.0)
-                .coerceIn(0.0, 24.0)
-        } else {
-            7.2
         }
+        if (sleepResult.isFailure) {
+            readError = sleepResult.exceptionOrNull()?.let { ex ->
+                if (ex is SecurityException) {
+                    "Background Health Connect read blocked — grant Background Access in Health Connect Settings."
+                } else {
+                    "Sleep read failed: ${ex.message ?: ex.javaClass.simpleName}"
+                }
+            }
+        }
+        val sleepRecords = sleepResult.getOrNull()?.records.orEmpty()
+        val stitchedSleep = SleepSessionStitcher.stitchLatestNight(
+            sleepRecords.map { rec ->
+                SleepWindow(
+                    startTime = rec.startTime,
+                    endTime = rec.endTime,
+                    originPackage = rec.metadata.dataOrigin.packageName,
+                )
+            }
+        )
 
-        // 2. Read latest RestingHeartRateRecord within the past 24 hours
-        val rhrResp = runCatching {
+        // 2. Read latest RestingHeartRateRecord within the past 36 hours (no fake 58 bpm!)
+        val rhrResult = runCatching {
             client.readRecords(
                 ReadRecordsRequest(
                     recordType = RestingHeartRateRecord::class,
-                    timeRangeFilter = TimeRangeFilter.between(now.minus(Duration.ofHours(24)), now),
+                    timeRangeFilter = TimeRangeFilter.between(now.minus(Duration.ofHours(36)), now),
                 )
             )
-        }.getOrNull()
-        val latestRhr = rhrResp?.records
+        }
+        val latestRhr = rhrResult.getOrNull()?.records
             ?.maxByOrNull { it.time }
             ?.beatsPerMinute
             ?.toInt()
             ?.coerceIn(30, 220)
-            ?: 58
 
         // 3. Aggregate daily steps via aggregate() (prevents multi-source double counting)
-        val stepsTotal = runCatching {
+        val stepsResult = runCatching {
             val agg = client.aggregate(
                 AggregateRequest(
                     metrics = setOf(StepsRecord.COUNT_TOTAL),
@@ -121,14 +149,22 @@ class HealthConnectManager(private val context: Context) {
                 )
             )
             (agg[StepsRecord.COUNT_TOTAL] ?: 0L).toInt().coerceIn(0, 200_000)
-        }.getOrDefault(0)
+        }
+        val stepsTotal = stepsResult.getOrDefault(0)
 
         return WatchBiometricSnapshot(
             dateIso = today.toString(),
-            wakeUpTimeIso = latestSleep?.endTime?.toString(),
-            sleepHours = sleepHours,
-            restingHeartRate = latestRhr,
+            wakeUpTimeIso = stitchedSleep?.wakeUpInstant?.toString(),
+            sleepHours = stitchedSleep?.totalSleepHours ?: 0.0,
+            restingHeartRate = latestRhr ?: 0,
             steps = stepsTotal,
+            hasRealSleepData = stitchedSleep != null && stitchedSleep.totalSleepHours > 0.0,
+            hasRealRhrData = latestRhr != null,
+            hasRealStepsData = stepsResult.isSuccess && stepsTotal > 0,
+            sleepSessionsFound = sleepRecords.size,
+            sleepOriginPackage = stitchedSleep?.originPackage,
+            hasBackgroundPermission = hasBgPerm,
+            readErrorMessage = readError,
         )
     }
 

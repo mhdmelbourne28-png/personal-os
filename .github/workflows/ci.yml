@@ -81,15 +81,15 @@ jobs:
           path: AureliaOS-Android.apk
           retention-days: 30
 
-      - name: Publish Direct Download Release v2.1.0 on main push
+      - name: Publish Direct Download Release v2.2.0 on main push
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release view v2.1.0 >/dev/null 2>&1; then
-            gh release upload v2.1.0 AureliaOS-Android.apk PersonalOS-Android.apk --clobber
+          if gh release view v2.2.0 >/dev/null 2>&1; then
+            gh release upload v2.2.0 AureliaOS-Android.apk PersonalOS-Android.apk --clobber
           else
-            gh release create v2.1.0 AureliaOS-Android.apk PersonalOS-Android.apk \
-              --title "Aurelia OS v2.1.0 — Scrollable 4-Tab Obsidian Android App" \
-              --notes "Native Aurelia OS Android APK v2.1.0 with Obsidian & Champagne Gold 'A' crest icon, scrollable 4-tab UI, all 10 verbatim HRCM™ affirmations with spoken voice playback, Smart Daily To-Do next-day carry-over, Nothing Smartwatch Health Connect wake-up sync, and Home-Screen Glance Widget."
+            gh release create v2.2.0 AureliaOS-Android.apk PersonalOS-Android.apk \
+              --title "Aurelia OS v2.2.0 — Real Nothing Watch Diagnostics, Wake Alerts & Cloud Bridge" \
+              --notes "Native Aurelia OS Android APK v2.2.0: 36h multi-segment Nothing X sleep stitching (zero fake 7.2h fallbacks), Live Health Connect + Background + Battery diagnostics, 1-Tap Watch-to-Aurelia Web OS Cloud sync bridge, Guaranteed Morning Backup Wake-Up Alert, 10 verbatim HRCM™ affirmations with voice playback, and Smart Daily To-Do carry-over."
           fi

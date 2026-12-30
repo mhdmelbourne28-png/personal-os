@@ -1,0 +1,89 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Aurelia 3D Cinema Studio — Shot-to-Shot Continuity Ledger",
+  "description": "Locks character identity, wardrobe, props, 180-degree blocking axis, lighting azimuth, and last-frame bridge pointers across a 1-to-30-minute 3D animated feature film.",
+  "type": "object",
+  "required": [
+    "projectId",
+    "title",
+    "targetLanguage",
+    "lipSyncMode",
+    "globalStyleLock",
+    "characterPacks",
+    "locationPlates",
+    "shots"
+  ],
+  "properties": {
+    "projectId": { "type": "string" },
+    "title": { "type": "string" },
+    "targetLanguage": { "type": "string" },
+    "lipSyncMode": { "enum": ["native_omni_av", "tts_neural_lipsync"] },
+    "globalStyleLock": { "type": "string" },
+    "characterPacks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "name", "visualDna", "ttsVoice", "frontNeutralPath", "threeQuarterHeroPath"],
+        "properties": {
+          "id": { "type": "string" },
+          "name": { "type": "string" },
+          "visualDna": { "type": "string" },
+          "ttsVoice": { "type": "string" },
+          "frontNeutralPath": { "type": "string" },
+          "threeQuarterHeroPath": { "type": "string" },
+          "expressionSheetPath": { "type": "string" },
+          "signatureProps": { "type": "array", "items": { "type": "string" } },
+          "wardrobeLock": { "type": "string" }
+        }
+      }
+    },
+    "locationPlates": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["locationId", "act", "platePath", "keyLightAzimuthDeg", "colorTemperatureKelvin"],
+        "properties": {
+          "locationId": { "type": "string" },
+          "act": { "type": "integer", "enum": [1, 2, 3] },
+          "platePath": { "type": "string" },
+          "keyLightAzimuthDeg": { "type": "number" },
+          "colorTemperatureKelvin": { "type": "integer" },
+          "atmosphereNotes": { "type": "string" }
+        }
+      }
+    },
+    "shots": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["shotNumber", "act", "locationId", "measuredSpeechSec", "effectiveDurationSec", "omniSegments", "cameraAxisRule"],
+        "properties": {
+          "shotNumber": { "type": "integer", "minimum": 1 },
+          "act": { "type": "integer", "enum": [1, 2, 3] },
+          "locationId": { "type": "string" },
+          "continuesFromPreviousShot": { "type": "boolean" },
+          "previousLastFramePath": { "type": ["string", "null"] },
+          "cameraAxisRule": {
+            "type": "string",
+            "description": "180-degree blocking lock, e.g. 'Hero screen-left looking right; Mentor screen-right looking left'"
+          },
+          "propContinuityState": {
+            "type": "object",
+            "additionalProperties": { "type": "string" },
+            "description": "Maps character name -> exact held prop/hand, e.g. {'Lord Rama': 'golden bow in left hand'}"
+          },
+          "measuredSpeechSec": { "type": "number", "minimum": 0 },
+          "effectiveDurationSec": { "type": "number", "minimum": 4 },
+          "omniSegments": {
+            "type": "array",
+            "items": { "type": "integer", "minimum": 4, "maximum": 15 }
+          },
+          "bestQcScore": { "type": "integer", "minimum": 0, "maximum": 100 },
+          "certified": { "type": "boolean" },
+          "rollbackUsed": { "type": "boolean" },
+          "strikesEscalatedToSplit": { "type": "boolean" }
+        }
+      }
+    }
+  }
+}

@@ -3,10 +3,14 @@ package run.cloud.personalos.companion
 import android.Manifest
 import android.appwidget.AppWidgetManager
 import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
+import android.provider.Settings
 import android.speech.tts.TextToSpeech
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -59,6 +63,8 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
@@ -88,6 +94,8 @@ import run.cloud.personalos.companion.model.DailyTodoCarryOverEngine
 import run.cloud.personalos.companion.model.DailyTodoEntry
 import run.cloud.personalos.companion.model.MorningRitualPrefs
 import run.cloud.personalos.companion.model.ReadinessEngine
+import run.cloud.personalos.companion.model.WakeUpDetector
+import run.cloud.personalos.companion.model.WatchCloudBridge
 import run.cloud.personalos.companion.model.WidgetDashboardState
 import run.cloud.personalos.companion.notifications.WakeUpNotifier
 import run.cloud.personalos.companion.widget.PersonalOsWidget
@@ -136,6 +144,9 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
 
     private var healthStatusText by mutableStateOf("Checking Health Connect...")
     private var hasPermissions by mutableStateOf(false)
+    private var hasBackgroundPermission by mutableStateOf(false)
+    private var hasNotificationPermission by mutableStateOf(true)
+    private var isIgnoringBatteryOptimizations by mutableStateOf(true)
     private var widgetState by mutableStateOf(WidgetDashboardState())
     private var ritualPrefs by mutableStateOf(MorningRitualPrefs())
     private var dailyTodos by mutableStateOf<List<DailyTodoEntry>>(emptyList())
@@ -151,7 +162,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
             if (hasPermissions) {
                 WakeUpCheckWorker.schedulePeriodic(this@MainActivity)
                 WakeUpCheckWorker.runImmediateSync(this@MainActivity)
-                statusBanner = "Health Connect granted! Periodic 15-min wake-up watch sync armed."
+                syncWatchNow()
             } else {
                 statusBanner = "Grant Sleep, Resting HR, and Steps permissions in Health Connect to enable wake-up alerts."
             }
@@ -161,6 +172,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private val requestNotificationPermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
+        hasNotificationPermission = granted
         statusBanner = if (granted) {
             "Notifications enabled — wake-up reminders will alert your phone & Nothing Smartwatch."
         } else {
@@ -180,10 +192,8 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         widgetState = store.loadWidgetState()
         dailyTodos = store.loadDailyTodos()
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
-            != PackageManager.PERMISSION_GRANTED
-        ) {
+        checkSystemPermissions()
+        if (!hasNotificationPermission && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             requestNotificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
 
@@ -194,6 +204,9 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                 ObsidianPersonalOsApp(
                     healthStatusText = healthStatusText,
                     hasPermissions = hasPermissions,
+                    hasBackgroundPermission = hasBackgroundPermission,
+                    hasNotificationPermission = hasNotificationPermission,
+                    isIgnoringBatteryOptimizations = isIgnoringBatteryOptimizations,
                     widgetState = widgetState,
                     ritualPrefs = ritualPrefs,
                     dailyTodos = dailyTodos,
@@ -208,8 +221,38 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                         }
                         requestHealthPermissions.launch(toRequest)
                     },
+                    onOpenHealthConnectSettings = { openHealthConnectSettings() },
+                    onOpenBatterySettings = { openBatteryOptimizationSettings() },
+                    onRequestNotificationPermission = {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            requestNotificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        }
+                    },
                     onSyncWatchNow = { syncWatchNow() },
+                    onSyncWatchToCloud = { syncWatchToWebCloud() },
                     onTestWakeNotification = { fireTestWakeNotification() },
+                    onToggleFallbackAlert = { enabled ->
+                        val updated = ritualPrefs.copy(fallbackEnabled = enabled)
+                        ritualPrefs = updated
+                        store.saveRitualPrefs(updated)
+                        WakeUpCheckWorker.schedulePeriodic(this@MainActivity)
+                        statusBanner = if (enabled) {
+                            "Guaranteed Morning Backup Alert ON (${updated.fallbackClockLabel}) — fires even if Nothing X delays sleep sync."
+                        } else {
+                            "Morning Backup Alert paused — only live Health Connect sleep wake-up will notify."
+                        }
+                    },
+                    onShiftFallbackTime = { deltaMinutes ->
+                        val totalMin = (ritualPrefs.fallbackHour * 60 + ritualPrefs.fallbackMinute + deltaMinutes)
+                            .coerceIn(4 * 60 + 30, 11 * 60 + 30)
+                        val updated = ritualPrefs.copy(
+                            fallbackHour = totalMin / 60,
+                            fallbackMinute = totalMin % 60,
+                        )
+                        ritualPrefs = updated
+                        store.saveRitualPrefs(updated)
+                        statusBanner = "Guaranteed Morning Backup Alert set to ${updated.fallbackClockLabel}."
+                    },
                     onPinWidget = { requestPinHomeScreenWidget() },
                     onOpenWebTab = { tab -> openWebCommandCenter(tab) },
                     onToggleSpeakAll = { toggleSpeakAllAffirmations() },
@@ -284,6 +327,23 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        checkSystemPermissions()
+        lifecycleScope.launch { refreshStatus() }
+    }
+
+    private fun checkSystemPermissions() {
+        hasNotificationPermission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
+                PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        isIgnoringBatteryOptimizations = pm?.isIgnoringBatteryOptimizations(packageName) ?: true
+    }
+
     override fun onInit(status: Int) {
         if (status == TextToSpeech.SUCCESS) {
             tts?.language = Locale.US
@@ -326,11 +386,15 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private suspend fun refreshStatus() {
         val avail = healthManager.checkAvailability()
         hasPermissions = healthManager.hasCorePermissions()
+        hasBackgroundPermission = healthManager.hasBackgroundReadPermission()
         healthStatusText = when (avail) {
             HealthConnectAvailability.AVAILABLE ->
                 if (hasPermissions) {
-                    val bg = if (healthManager.isBackgroundReadSupported()) " + Background Reads" else ""
-                    "Connected to Android Health Connect$bg"
+                    if (hasBackgroundPermission) {
+                        "Connected to Android Health Connect + Background Reads"
+                    } else {
+                        "Connected (Foreground Only — Enable Background Access for Auto Wake Alerts)"
+                    }
                 } else {
                     "Health Connect Ready — Grant Watch Permissions"
                 }
@@ -350,38 +414,156 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                 statusBanner = "Grant Health Connect permissions first (Nothing X -> Health Connect)."
                 return@launch
             }
-            val readiness = ReadinessEngine.evaluate(
-                sleepHours = snap.sleepHours,
-                restingHeartRate = snap.restingHeartRate,
-            )
+            hasBackgroundPermission = snap.hasBackgroundPermission
             val zone = ZoneId.systemDefault()
             val fmt = DateTimeFormatter.ofPattern("h:mm a").withZone(zone)
-            val wakeLabel = snap.wakeUpTimeIso
-                ?.let { runCatching { fmt.format(Instant.parse(it)) }.getOrNull() }
-                ?: "No sleep session yet"
+            val wakeInstant = snap.wakeUpTimeIso?.let { runCatching { Instant.parse(it) }.getOrNull() }
+            val wakeLabel = wakeInstant?.let { fmt.format(it) } ?: "No sleep in Health Connect"
+
+            val readiness = ReadinessEngine.evaluate(
+                sleepHours = if (snap.hasRealSleepData) snap.sleepHours else 7.0,
+                restingHeartRate = if (snap.hasRealRhrData) snap.restingHeartRate else 60,
+            )
+
+            // Also fire today's wake-up notification during foreground sync if it hasn't fired yet
+            var wakeNotified = false
+            if (wakeInstant != null && WakeUpDetector.shouldTriggerMorningRitual(wakeInstant, ritualPrefs, zone)) {
+                val sent = WakeUpNotifier.showMorningWakeUpNotification(
+                    context = this@MainActivity,
+                    wakeClockLabel = wakeLabel,
+                    readiness = readiness,
+                    affirmations = ritualPrefs.affirmations,
+                )
+                if (sent) {
+                    store.markTriggeredForDate(snap.dateIso)
+                    ritualPrefs = store.loadRitualPrefs()
+                    wakeNotified = true
+                }
+            }
+
+            val diag = when {
+                snap.readErrorMessage != null -> snap.readErrorMessage
+                snap.hasRealSleepData ->
+                    "Live sleep (${"%.1f".format(snap.sleepHours)}h, ${snap.sleepSessionsFound} session(s) from ${snap.sleepOriginPackage ?: "Nothing Watch"})."
+                else ->
+                    "0 Sleep records found in Health Connect (36h). Open Nothing X -> Profile -> Health Connect -> turn Sleep ON, then tap Sync Watch Now."
+            }
 
             val nextWidget = widgetState.copy(
                 wakeUpClockLabel = wakeLabel,
-                readinessScore = readiness.score,
+                readinessScore = if (snap.hasRealSleepData) readiness.score else 0,
                 readinessBand = readiness.band,
-                sleepHours = snap.sleepHours,
-                restingHeartRate = snap.restingHeartRate,
+                sleepHours = if (snap.hasRealSleepData) snap.sleepHours else 0.0,
+                restingHeartRate = if (snap.hasRealRhrData) snap.restingHeartRate else 0,
                 steps = snap.steps,
                 workoutTitle = "${readiness.workoutTitle} (${readiness.workoutDurationMin}m)",
                 morningAffirmation = ritualPrefs.affirmations.firstOrNull().orEmpty(),
                 lastUpdatedLabel = "Synced ${fmt.format(Instant.now())}",
+                hasRealSleepData = snap.hasRealSleepData,
+                hasRealRhrData = snap.hasRealRhrData,
+                sleepSessionsFound = snap.sleepSessionsFound,
+                sleepOriginLabel = snap.sleepOriginPackage ?: "Nothing X (awaiting sleep write)",
+                lastWakeIso = snap.wakeUpTimeIso,
+                lastSyncDateIso = snap.dateIso,
+                lastSyncDiagnostic = diag,
             )
             store.saveWidgetState(nextWidget)
             widgetState = nextWidget
             PersonalOsWidget().updateAll(this@MainActivity)
-            statusBanner = "Synced Nothing Watch: Wake $wakeLabel • Readiness ${readiness.score}/100 (${readiness.band.label})."
+
+            statusBanner = if (snap.hasRealSleepData) {
+                val rhrLabel = if (snap.hasRealRhrData) "${snap.restingHeartRate} bpm" else "RHR n/a"
+                val notifSuffix = if (wakeNotified) " Morning alert sent!" else ""
+                "Synced Nothing Watch: ${"%.1f".format(snap.sleepHours)}h sleep (Wake $wakeLabel) • $rhrLabel • ${snap.steps} steps.$notifSuffix Tap 'Sync Watch -> Web Cloud' to update Web OS."
+            } else {
+                "Health Connect checked (${snap.steps} steps), but 0 Sleep sessions found in last 36h. Open Nothing X -> Profile -> Health Connect -> enable Sleep, then tap Sync Watch Now."
+            }
         }
+    }
+
+    private fun syncWatchToWebCloud() {
+        lifecycleScope.launch {
+            if (hasPermissions) {
+                // Pull freshest watch numbers right before bridging to Aurelia Web OS
+                val snap = healthManager.readLatestWatchSnapshot()
+                if (snap != null) {
+                    val zone = ZoneId.systemDefault()
+                    val fmt = DateTimeFormatter.ofPattern("h:mm a").withZone(zone)
+                    val wakeLabel = snap.wakeUpTimeIso
+                        ?.let { runCatching { fmt.format(Instant.parse(it)) }.getOrNull() }
+                        ?: "No sleep in Health Connect"
+                    val readiness = ReadinessEngine.evaluate(
+                        sleepHours = if (snap.hasRealSleepData) snap.sleepHours else 7.0,
+                        restingHeartRate = if (snap.hasRealRhrData) snap.restingHeartRate else 60,
+                    )
+                    val nextWidget = widgetState.copy(
+                        wakeUpClockLabel = wakeLabel,
+                        readinessScore = if (snap.hasRealSleepData) readiness.score else 0,
+                        readinessBand = readiness.band,
+                        sleepHours = if (snap.hasRealSleepData) snap.sleepHours else 0.0,
+                        restingHeartRate = if (snap.hasRealRhrData) snap.restingHeartRate else 0,
+                        steps = snap.steps,
+                        hasRealSleepData = snap.hasRealSleepData,
+                        hasRealRhrData = snap.hasRealRhrData,
+                        sleepSessionsFound = snap.sleepSessionsFound,
+                        sleepOriginLabel = snap.sleepOriginPackage ?: widgetState.sleepOriginLabel,
+                        lastWakeIso = snap.wakeUpTimeIso,
+                        lastSyncDateIso = snap.dateIso,
+                        lastUpdatedLabel = "Synced ${fmt.format(Instant.now())}",
+                    )
+                    store.saveWidgetState(nextWidget)
+                    widgetState = nextWidget
+                }
+            }
+            val dateIso = widgetState.lastSyncDateIso ?: LocalDate.now().toString()
+            val urlStr = WatchCloudBridge.buildWebSyncUrl(
+                baseUrl = BuildConfig.PERSONAL_OS_BASE_URL,
+                tab = "health",
+                state = widgetState,
+                dateIso = dateIso,
+            )
+            CustomTabsIntent.Builder().build().launchUrl(this@MainActivity, Uri.parse(urlStr))
+        }
+    }
+
+    private fun openHealthConnectSettings() {
+        val opened = runCatching {
+            startActivity(healthManager.buildHealthConnectSettingsIntent())
+            true
+        }.getOrDefault(false)
+        if (!opened) {
+            runCatching {
+                startActivity(
+                    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                        data = Uri.fromParts("package", packageName, null)
+                    }
+                )
+            }
+            statusBanner = "Open Settings -> Security & privacy -> Privacy controls -> Health Connect -> App permissions -> Aurelia OS."
+        }
+    }
+
+    private fun openBatteryOptimizationSettings() {
+        val opened = runCatching {
+            startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            true
+        }.getOrDefault(false)
+        if (!opened) {
+            runCatching {
+                startActivity(
+                    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                        data = Uri.fromParts("package", packageName, null)
+                    }
+                )
+            }
+        }
+        statusBanner = "Find Aurelia OS -> Battery -> select Unrestricted so Android never delays your morning wake-up alert."
     }
 
     private fun fireTestWakeNotification() {
         val readiness = ReadinessEngine.evaluate(
-            sleepHours = widgetState.sleepHours,
-            restingHeartRate = widgetState.restingHeartRate,
+            sleepHours = if (widgetState.hasRealSleepData) widgetState.sleepHours else 7.4,
+            restingHeartRate = if (widgetState.hasRealRhrData) widgetState.restingHeartRate else 58,
         )
         val fmt = DateTimeFormatter.ofPattern("h:mm a").withZone(ZoneId.systemDefault())
         val fired = WakeUpNotifier.showMorningWakeUpNotification(
@@ -409,8 +591,14 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     }
 
     private fun openWebCommandCenter(tab: String = "command") {
-        val url = Uri.parse("${BuildConfig.PERSONAL_OS_BASE_URL}/?tab=$tab")
-        CustomTabsIntent.Builder().build().launchUrl(this, url)
+        val dateIso = widgetState.lastSyncDateIso ?: LocalDate.now().toString()
+        val urlStr = WatchCloudBridge.buildWebSyncUrl(
+            baseUrl = BuildConfig.PERSONAL_OS_BASE_URL,
+            tab = tab,
+            state = widgetState,
+            dateIso = dateIso,
+        )
+        CustomTabsIntent.Builder().build().launchUrl(this, Uri.parse(urlStr))
     }
 }
 
@@ -418,6 +606,9 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
 private fun ObsidianPersonalOsApp(
     healthStatusText: String,
     hasPermissions: Boolean,
+    hasBackgroundPermission: Boolean,
+    hasNotificationPermission: Boolean,
+    isIgnoringBatteryOptimizations: Boolean,
     widgetState: WidgetDashboardState,
     ritualPrefs: MorningRitualPrefs,
     dailyTodos: List<DailyTodoEntry>,
@@ -425,8 +616,14 @@ private fun ObsidianPersonalOsApp(
     speakingAll: Boolean,
     onDismissBanner: () -> Unit,
     onRequestHealthPermissions: () -> Unit,
+    onOpenHealthConnectSettings: () -> Unit,
+    onOpenBatterySettings: () -> Unit,
+    onRequestNotificationPermission: () -> Unit,
     onSyncWatchNow: () -> Unit,
+    onSyncWatchToCloud: () -> Unit,
     onTestWakeNotification: () -> Unit,
+    onToggleFallbackAlert: (Boolean) -> Unit,
+    onShiftFallbackTime: (Int) -> Unit,
     onPinWidget: () -> Unit,
     onOpenWebTab: (String) -> Unit,
     onToggleSpeakAll: () -> Unit,
@@ -516,10 +713,20 @@ private fun ObsidianPersonalOsApp(
                 1 -> WatchHealthTab(
                     healthStatusText = healthStatusText,
                     hasPermissions = hasPermissions,
+                    hasBackgroundPermission = hasBackgroundPermission,
+                    hasNotificationPermission = hasNotificationPermission,
+                    isIgnoringBatteryOptimizations = isIgnoringBatteryOptimizations,
                     widgetState = widgetState,
+                    ritualPrefs = ritualPrefs,
                     onRequestHealthPermissions = onRequestHealthPermissions,
+                    onOpenHealthConnectSettings = onOpenHealthConnectSettings,
+                    onOpenBatterySettings = onOpenBatterySettings,
+                    onRequestNotificationPermission = onRequestNotificationPermission,
                     onSyncWatchNow = onSyncWatchNow,
+                    onSyncWatchToCloud = onSyncWatchToCloud,
                     onTestWakeNotification = onTestWakeNotification,
+                    onToggleFallbackAlert = onToggleFallbackAlert,
+                    onShiftFallbackTime = onShiftFallbackTime,
                     onOpenFitnessWeb = { onOpenWebTab("health") },
                 )
                 2 -> HrcmAffirmationsTab(
@@ -588,7 +795,11 @@ private fun HomeCommandTab(
         Text("DAILY MOMENTUM SNAPSHOT", color = ChampagneGold, fontSize = 11.sp, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(6.dp))
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            MetricPill("Readiness", "${widgetState.readinessScore}/100", EditorialSage)
+            MetricPill(
+                "Readiness",
+                if (widgetState.hasRealSleepData) "${widgetState.readinessScore}/100" else "Sync Watch",
+                if (widgetState.hasRealSleepData) EditorialSage else ChampagneGold,
+            )
             MetricPill("HRCM", "$affirmationsDone/$affirmationsTotal", ChampagneGold)
             MetricPill("To-Dos", "$todosDone/$todosTotal", AlabasterInk)
         }
@@ -666,25 +877,43 @@ private fun HomeCommandTab(
 private fun WatchHealthTab(
     healthStatusText: String,
     hasPermissions: Boolean,
+    hasBackgroundPermission: Boolean,
+    hasNotificationPermission: Boolean,
+    isIgnoringBatteryOptimizations: Boolean,
     widgetState: WidgetDashboardState,
+    ritualPrefs: MorningRitualPrefs,
     onRequestHealthPermissions: () -> Unit,
+    onOpenHealthConnectSettings: () -> Unit,
+    onOpenBatterySettings: () -> Unit,
+    onRequestNotificationPermission: () -> Unit,
     onSyncWatchNow: () -> Unit,
+    onSyncWatchToCloud: () -> Unit,
     onTestWakeNotification: () -> Unit,
+    onToggleFallbackAlert: (Boolean) -> Unit,
+    onShiftFallbackTime: (Int) -> Unit,
     onOpenFitnessWeb: () -> Unit,
 ) {
     Text("NOTHING SMARTWATCH & FITNESS", color = ChampagneGold, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.4.sp)
     Text("Wake-Up & Body Readiness", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = AlabasterInk)
 
+    // Primary Watch Status Card
     AtelierCard {
         Text(
             text = healthStatusText,
-            color = if (hasPermissions) EditorialSage else ChampagneGold,
+            color = if (hasPermissions && hasBackgroundPermission) EditorialSage else ChampagneGold,
             style = MaterialTheme.typography.labelLarge,
             fontWeight = FontWeight.SemiBold,
         )
-        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(6.dp))
+        val sleepDisplay = if (widgetState.hasRealSleepData) "${"%.1f".format(widgetState.sleepHours)}h" else "No Sleep Yet"
+        val rhrDisplay = if (widgetState.hasRealRhrData) "${widgetState.restingHeartRate} bpm" else "No RHR Yet"
+        val readinessDisplay = if (widgetState.hasRealSleepData) {
+            "${widgetState.readinessScore}/100 (${widgetState.readinessBand.label})"
+        } else {
+            "Awaiting Nothing X sleep write"
+        }
         Text(
-            text = "Wake-Up: ${widgetState.wakeUpClockLabel} • Readiness ${widgetState.readinessScore}/100 (${widgetState.readinessBand.label})",
+            text = "Wake-Up: ${widgetState.wakeUpClockLabel} • Readiness $readinessDisplay",
             color = AlabasterInk,
             fontWeight = FontWeight.Bold,
         )
@@ -694,35 +923,165 @@ private fun WatchHealthTab(
             style = MaterialTheme.typography.bodyMedium,
         )
         Text(
-            text = "Sleep ${"%.1f".format(widgetState.sleepHours)}h • RHR ${widgetState.restingHeartRate} bpm • ${widgetState.steps} steps",
+            text = "Sleep $sleepDisplay • RHR $rhrDisplay • ${widgetState.steps} steps • ${widgetState.lastUpdatedLabel}",
             color = StoneMuted,
             style = MaterialTheme.typography.bodySmall,
         )
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(10.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
             Button(
                 onClick = if (hasPermissions) onSyncWatchNow else onRequestHealthPermissions,
                 modifier = Modifier.weight(1f),
                 colors = ButtonDefaults.buttonColors(containerColor = ChampagneGold, contentColor = ObsidianCanvas),
             ) {
-                Text(if (hasPermissions) "Sync Watch Now" else "Grant Watch Access", fontWeight = FontWeight.Bold)
+                Text(if (hasPermissions) "Sync Watch Now" else "Grant Watch Access", fontWeight = FontWeight.Bold, fontSize = 12.sp)
             }
             OutlinedButton(
                 onClick = onTestWakeNotification,
                 modifier = Modifier.weight(1f),
                 border = BorderStroke(1.dp, ObsidianHairline),
             ) {
-                Text("Test Wake Alert", color = AlabasterInk)
+                Text("Test Wake Alert", color = AlabasterInk, fontSize = 12.sp)
             }
         }
         Spacer(Modifier.height(8.dp))
+        Button(
+            onClick = onSyncWatchToCloud,
+            modifier = Modifier.fillMaxWidth(),
+            colors = ButtonDefaults.buttonColors(containerColor = EditorialSage, contentColor = ObsidianCanvas),
+        ) {
+            Text("Sync Watch -> Aurelia Web OS Cloud", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+        }
+    }
+
+    // Live Health Connect & Wake-Up Alert Diagnostics Card
+    AtelierCard {
+        Text("LIVE HEALTH CONNECT & WAKE-UP DIAGNOSTICS", color = ChampagneGold, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+        Spacer(Modifier.height(6.dp))
+        DiagnosticStatusRow("Health Connect Core Read", if (hasPermissions) "Granted" else "Missing", hasPermissions)
+        DiagnosticStatusRow("Background Health Read", if (hasBackgroundPermission) "Granted" else "OFF (blocks auto wake)", hasBackgroundPermission)
+        DiagnosticStatusRow("Phone & Watch Notifications", if (hasNotificationPermission) "Allowed" else "Blocked", hasNotificationPermission)
+        DiagnosticStatusRow("Battery Background Mode", if (isIgnoringBatteryOptimizations) "Unrestricted" else "Optimized (delays wake)", isIgnoringBatteryOptimizations)
+        DiagnosticStatusRow(
+            "36h Sleep Sessions Found",
+            "${widgetState.sleepSessionsFound} (${widgetState.sleepOriginLabel})",
+            widgetState.hasRealSleepData,
+        )
+        Spacer(Modifier.height(6.dp))
+        Text(
+            text = widgetState.lastSyncDiagnostic,
+            color = StoneMuted,
+            style = MaterialTheme.typography.bodySmall,
+            lineHeight = 18.sp,
+        )
+        Spacer(Modifier.height(10.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            OutlinedButton(
+                onClick = onOpenHealthConnectSettings,
+                modifier = Modifier.weight(1f),
+                border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.5f)),
+            ) {
+                Text("Health Connect", color = ChampagneGold, fontSize = 11.sp)
+            }
+            OutlinedButton(
+                onClick = onOpenBatterySettings,
+                modifier = Modifier.weight(1f),
+                border = BorderStroke(1.dp, ObsidianHairline),
+            ) {
+                Text("Battery Unrestricted", color = AlabasterInk, fontSize = 11.sp)
+            }
+        }
+        if (!hasNotificationPermission) {
+            Spacer(Modifier.height(8.dp))
+            Button(
+                onClick = onRequestNotificationPermission,
+                modifier = Modifier.fillMaxWidth(),
+                colors = ButtonDefaults.buttonColors(containerColor = EditorialRose, contentColor = ObsidianCanvas),
+            ) {
+                Text("Allow Morning Notifications Now", fontWeight = FontWeight.Bold)
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        Text(
+            text = "Nothing Watch checklist: Open Nothing X -> Profile -> Third-Party Apps / Health Connect -> toggle Sleep, Heart Rate, and Steps ON.",
+            color = StoneMuted,
+            fontSize = 11.sp,
+            lineHeight = 16.sp,
+        )
+    }
+
+    // Guaranteed Morning Backup Alert Card (so Nothing X sync lag never skips your morning ritual)
+    AtelierCard {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("GUARANTEED MORNING WAKE ALERT", color = ChampagneGold, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                Text(
+                    text = "Watch window ${ritualPrefs.windowLabel} • Backup at ${ritualPrefs.fallbackClockLabel}",
+                    color = AlabasterInk,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+            }
+            Switch(
+                checked = ritualPrefs.fallbackEnabled,
+                onCheckedChange = onToggleFallbackAlert,
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = ObsidianCanvas,
+                    checkedTrackColor = ChampagneGold,
+                ),
+            )
+        }
+        Text(
+            text = "Fires immediately when your Nothing Watch ends sleep — and guarantees a backup alert at ${ritualPrefs.fallbackClockLabel} if Nothing X hasn't synced yet.",
+            color = StoneMuted,
+            fontSize = 11.sp,
+            lineHeight = 16.sp,
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            OutlinedButton(
+                onClick = { onShiftFallbackTime(-30) },
+                modifier = Modifier.weight(1f),
+                border = BorderStroke(1.dp, ObsidianHairline),
+            ) {
+                Text("-30 min", color = AlabasterInk, fontSize = 12.sp)
+            }
+            OutlinedButton(
+                onClick = { onShiftFallbackTime(30) },
+                modifier = Modifier.weight(1f),
+                border = BorderStroke(1.dp, ObsidianHairline),
+            ) {
+                Text("+30 min", color = AlabasterInk, fontSize = 12.sp)
+            }
+        }
+        Spacer(Modifier.height(4.dp))
         OutlinedButton(
             onClick = onOpenFitnessWeb,
             modifier = Modifier.fillMaxWidth(),
             border = BorderStroke(1.dp, ObsidianHairline),
         ) {
-            Text("Open Full Fitness Coach Analytics", color = AlabasterInk)
+            Text("Open Full Fitness Coach Analytics", color = AlabasterInk, fontSize = 12.sp)
         }
+    }
+}
+
+@Composable
+private fun DiagnosticStatusRow(label: String, value: String, ok: Boolean) {
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(label, color = StoneMuted, fontSize = 11.sp, modifier = Modifier.weight(1f))
+        Text(
+            text = value,
+            color = if (ok) EditorialSage else EditorialRose,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+        )
     }
 }
 

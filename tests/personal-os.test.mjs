@@ -548,7 +548,7 @@ test('Aurelia OS brand parity, Smart Daily To-Do carry-over, Android scroll-lock
   assert.match(cssSrc, /background-attachment:\s*scroll;/);
   assert.match(cssSrc, /dialog:modal\s*\{\s*overscroll-behavior:\s*contain;/);
   assert.match(cssSrc, /dialog::backdrop\s*\{[\s\S]*overscroll-behavior:\s*contain;/);
-  assert.match(swSrc, /aurelia-os-shell-v3/);
+  assert.match(swSrc, /aurelia-os-shell-v4/);
   assert.equal(manifest.orientation, 'any');
 
   // Desktop PC standalone app & 1-click launchers
@@ -558,7 +558,7 @@ test('Aurelia OS brand parity, Smart Daily To-Do carry-over, Android scroll-lock
   assert.match(electronMain, /CommandOrControl\+Shift\+Space/);
   assert.match(electronMain, /new Tray\(/);
 
-  // Android v2.1.0 parity (edge-to-edge scrollable 4-tab + 10 HRCM affirmations)
+  // Android parity (edge-to-edge scrollable 4-tab + 10 HRCM affirmations)
   assert.match(androidMain, /enableEdgeToEdge\(\)/);
   assert.match(androidMain, /NavigationBar\(/);
   assert.match(androidMain, /TextToSpeech/);
@@ -567,4 +567,53 @@ test('Aurelia OS brand parity, Smart Daily To-Do carry-over, Android scroll-lock
   assert.match(androidModels, /75 kgs/);
   assert.match(androidModels, /MAX_AFFIRMATION_CHARS = 360/);
 });
+
+test('Gmail true unread sync, Nothing Watch 36h stitching + Cloud Bridge (v2.2.0), and aurelia-3d-cinema-studio skill backup', () => {
+  // 1. Gmail true unread count (labels/INBOX) + prioritized is:unread query + multi-account ?authuser= URL
+  const syncSrc = fs.readFileSync(path.join(ROOT, 'src/services/workspaceSync.ts'), 'utf8');
+  const appSrc = fs.readFileSync(path.join(ROOT, 'src/App.tsx'), 'utf8');
+  assert.match(syncSrc, /\/labels\/INBOX/);
+  assert.match(syncSrc, /is%3Aunread/);
+  assert.match(syncSrc, /authuser=\$\{encodeURIComponent\(email\)\}/);
+  assert.match(syncSrc, /messagesUnread/);
+  assert.match(appSrc, /Live 3-Account Gmail Inbox/);
+  assert.match(appSrc, /1-Tap Reconnect/);
+
+  // 2. Android v2.2.0 Watch 36h sleep stitching, zero fake 7.2h fallback, guaranteed fallback alert & Web Watch Cloud Bridge
+  const hcSrc = fs.readFileSync(
+    path.join(ROOT, 'android-companion/app/src/main/java/run/cloud/personalos/companion/health/HealthConnectManager.kt'),
+    'utf8'
+  );
+  const modelsSrc = fs.readFileSync(
+    path.join(ROOT, 'android-companion/app/src/main/java/run/cloud/personalos/companion/model/PersonalOsModels.kt'),
+    'utf8'
+  );
+  const gradleSrc = fs.readFileSync(path.join(ROOT, 'android-companion/app/build.gradle.kts'), 'utf8');
+  assert.match(hcSrc, /Duration\.ofHours\(36\)/);
+  assert.match(hcSrc, /SleepSessionStitcher\.stitchLatestNight/);
+  assert.doesNotMatch(hcSrc, /else \{\s*7\.2\s*\}/);
+  assert.match(modelsSrc, /object WatchCloudBridge/);
+  assert.match(modelsSrc, /shouldTriggerFallbackMorningRitual/);
+  assert.match(gradleSrc, /versionName = "2\.2\.0"/);
+  assert.match(appSrc, /function parseWatchSyncFromSearch/);
+  assert.match(appSrc, /source: 'nothing_watch_health_connect'/);
+
+  // 3. Transferable aurelia-3d-cinema-studio skill + portable backup ZIP + Cinema Studio UI download link
+  const skillMd = fs.readFileSync(path.join(ROOT, 'aurelia-3d-cinema-studio/SKILL.md'), 'utf8');
+  assert.match(skillMd, /^---\r?\nname:\s*aurelia-3d-cinema-studio\r?\n/);
+  assert.ok(fs.existsSync(path.join(ROOT, 'aurelia-3d-cinema-studio/scripts/produce_film.py')));
+  assert.ok(fs.existsSync(path.join(ROOT, 'aurelia-3d-cinema-studio/references/studio-qc-rubric.md')));
+  assert.ok(fs.existsSync(path.join(ROOT, 'aurelia-3d-cinema-studio/references/lipsync-and-audio-engineering.md')));
+  assert.ok(fs.existsSync(path.join(ROOT, 'aurelia-3d-cinema-studio/references/continuity-ledger-schema.json')));
+
+  const zipPath = path.join(ROOT, 'public/downloads/aurelia-3d-cinema-studio-skill.zip');
+  assert.equal(fs.existsSync(zipPath), true, 'Portable skill ZIP must exist');
+  const zipBytes = fs.readFileSync(zipPath);
+  assert.deepEqual(Array.from(zipBytes.subarray(0, 2)), [0x50, 0x4b], 'Skill backup must be a valid PK ZIP archive');
+  assert.ok(zipBytes.length > 10_000, 'Skill backup ZIP must contain full SKILL.md, references, and script');
+
+  const studioSrc = fs.readFileSync(path.join(ROOT, 'src/components/VideoStudioHub.tsx'), 'utf8');
+  assert.match(studioSrc, /\/downloads\/aurelia-3d-cinema-studio-skill\.zip/);
+});
+
 

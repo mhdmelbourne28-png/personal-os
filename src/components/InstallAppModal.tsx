@@ -125,13 +125,13 @@ export function InstallAppModal({
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div>
                   <span className="inline-flex items-center gap-1 rounded-full bg-[#d8a84e]/15 px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-[#f4dfb4]">
-                    v2.1.0 • Native Android APK
+                    v2.2.0 • Native Android APK
                   </span>
                   <h3 className="mt-1.5 text-base font-semibold text-slate-100">
-                    Direct Aurelia OS Android APK (Full Scrollable 4-Tab App)
+                    Direct Aurelia OS Android APK (Watch Cloud Sync + Wake Alerts)
                   </h3>
                   <p className="mt-1 text-xs leading-relaxed text-slate-400">
-                    Includes native Android Health Connect wake-up sync for your Nothing Smartwatch, all 10 verbatim HRCM™ affirmations with spoken voice playback, Smart Daily To-Do carry-over, Home-Screen Widget, and smooth full-page scrolling.
+                    36-hour multi-segment Nothing Smartwatch sleep sync (zero fake defaults), Live Health Connect + Battery diagnostics, 1-Tap Watch-to-Web Cloud sync, Guaranteed Morning Backup Wake Alert, all 10 verbatim HRCM™ affirmations with voice playback, Smart Daily To-Do carry-over, and Home-Screen Widget.
                   </p>
                 </div>
               </div>

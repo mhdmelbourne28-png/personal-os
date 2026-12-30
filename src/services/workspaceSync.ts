@@ -23,11 +23,21 @@ export interface SyncedSlotResult {
 
 interface GmailListResponse {
   messages?: Array<{ id: string; threadId: string }>;
+  resultSizeEstimate?: number;
+}
+
+interface GmailLabelResponse {
+  id?: string;
+  messagesTotal?: number;
+  messagesUnread?: number;
+  threadsTotal?: number;
+  threadsUnread?: number;
 }
 
 interface GmailMessageResponse {
   id: string;
   snippet?: string;
+  internalDate?: string;
   labelIds?: string[];
   payload?: {
     headers?: Array<{ name: string; value: string }>;
@@ -106,6 +116,12 @@ function safeExternalId(raw?: string, fallback = 'item'): string {
   return (raw || fallback).slice(0, 256);
 }
 
+export function buildAccountGmailMessageUrl(email: string, messageId: string): string {
+  return safeHttpsUrl(
+    `https://mail.google.com/mail/?authuser=${encodeURIComponent(email)}#inbox/${encodeURIComponent(messageId)}`
+  );
+}
+
 export async function syncWorkspaceSlot(
   slot: AccountSlot,
   label: string,
@@ -133,33 +149,47 @@ export async function syncWorkspaceSlot(
   const timeMin = encodeURIComponent(nowIso);
   const items: Omit<WorkspaceItem, 'id' | 'ownerId'>[] = [];
 
-  // Run Gmail, Calendar, Drive, and Tasks reads in parallel for speed
-  const [gmailRes, calRes, driveRes, tasksRes] = await Promise.allSettled([
-    fetchSlotWorkspaceApi<GmailListResponse>(
-      slot,
-      'https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=5&q=in:inbox',
-      {},
-      { interactive: false }
-    ),
-    fetchSlotWorkspaceApi<CalendarEventsResponse>(
-      slot,
-      `https://www.googleapis.com/calendar/v3/calendars/primary/events?singleEvents=true&orderBy=startTime&maxResults=8&timeMin=${timeMin}`,
-      {},
-      { interactive: false }
-    ),
-    fetchSlotWorkspaceApi<DriveFilesResponse>(
-      slot,
-      'https://www.googleapis.com/drive/v3/files?pageSize=6&orderBy=modifiedTime%20desc&fields=files(id,name,mimeType,modifiedTime,webViewLink)&q=trashed%3Dfalse',
-      {},
-      { interactive: false }
-    ),
-    fetchSlotWorkspaceApi<TasksListResponse>(
-      slot,
-      'https://tasks.googleapis.com/tasks/v1/lists/@default/tasks?showCompleted=false&maxResults=8',
-      {},
-      { interactive: false }
-    ),
-  ]);
+  // Run Gmail INBOX label count, newest UNREAD inbox messages, recent inbox fallback,
+  // Calendar, Drive, and Tasks reads in parallel for speed & accuracy.
+  const [gmailLabelRes, gmailUnreadRes, gmailRecentRes, calRes, driveRes, tasksRes] =
+    await Promise.allSettled([
+      fetchSlotWorkspaceApi<GmailLabelResponse>(
+        slot,
+        'https://gmail.googleapis.com/gmail/v1/users/me/labels/INBOX',
+        {},
+        { interactive: false }
+      ),
+      fetchSlotWorkspaceApi<GmailListResponse>(
+        slot,
+        'https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=15&q=in%3Ainbox%20is%3Aunread',
+        {},
+        { interactive: false }
+      ),
+      fetchSlotWorkspaceApi<GmailListResponse>(
+        slot,
+        'https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=8&q=in%3Ainbox',
+        {},
+        { interactive: false }
+      ),
+      fetchSlotWorkspaceApi<CalendarEventsResponse>(
+        slot,
+        `https://www.googleapis.com/calendar/v3/calendars/primary/events?singleEvents=true&orderBy=startTime&maxResults=10&timeMin=${timeMin}`,
+        {},
+        { interactive: false }
+      ),
+      fetchSlotWorkspaceApi<DriveFilesResponse>(
+        slot,
+        'https://www.googleapis.com/drive/v3/files?pageSize=6&orderBy=modifiedTime%20desc&fields=files(id,name,mimeType,modifiedTime,webViewLink)&q=trashed%3Dfalse',
+        {},
+        { interactive: false }
+      ),
+      fetchSlotWorkspaceApi<TasksListResponse>(
+        slot,
+        'https://tasks.googleapis.com/tasks/v1/lists/@default/tasks?showCompleted=false&maxResults=8',
+        {},
+        { interactive: false }
+      ),
+    ]);
 
   const warnings: string[] = [];
   const describeErr = (reason: unknown): string => {
@@ -173,18 +203,37 @@ export async function syncWorkspaceSlot(
     return raw.slice(0, 180);
   };
 
-  if (gmailRes.status === 'rejected') warnings.push(`Gmail: ${describeErr(gmailRes.reason)}`);
+  if (gmailUnreadRes.status === 'rejected' && gmailRecentRes.status === 'rejected') {
+    warnings.push(`Gmail: ${describeErr(gmailUnreadRes.reason)}`);
+  } else if (gmailLabelRes.status === 'rejected') {
+    warnings.push(`Gmail Label Count: ${describeErr(gmailLabelRes.reason)}`);
+  }
   if (calRes.status === 'rejected') warnings.push(`Calendar: ${describeErr(calRes.reason)}`);
   if (driveRes.status === 'rejected') warnings.push(`Drive: ${describeErr(driveRes.reason)}`);
   if (tasksRes.status === 'rejected') warnings.push(`Tasks: ${describeErr(tasksRes.reason)}`);
 
-  let unreadCount = 0;
-  if (gmailRes.status === 'fulfilled' && gmailRes.value.messages?.length) {
+  // Merge newest UNREAD messages first + recent inbox messages (deduplicated, up to 15 emails/slot)
+  const mergedMessageIds: string[] = [];
+  const seenIds = new Set<string>();
+  const appendIds = (list?: Array<{ id: string }>) => {
+    if (!list) return;
+    for (const m of list) {
+      if (m.id && !seenIds.has(m.id) && mergedMessageIds.length < 15) {
+        seenIds.add(m.id);
+        mergedMessageIds.push(m.id);
+      }
+    }
+  };
+  if (gmailUnreadRes.status === 'fulfilled') appendIds(gmailUnreadRes.value.messages);
+  if (gmailRecentRes.status === 'fulfilled') appendIds(gmailRecentRes.value.messages);
+
+  let fetchedUnreadCount = 0;
+  if (mergedMessageIds.length > 0) {
     const detailResults = await Promise.allSettled(
-      gmailRes.value.messages.slice(0, 5).map((m) =>
+      mergedMessageIds.map((id) =>
         fetchSlotWorkspaceApi<GmailMessageResponse>(
           slot,
-          `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(m.id)}?format=metadata&metadataHeaders=Subject&metadataHeaders=From&metadataHeaders=Date`,
+          `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(id)}?format=metadata&metadataHeaders=Subject&metadataHeaders=From&metadataHeaders=Date`,
           {},
           { interactive: false }
         )
@@ -196,7 +245,14 @@ export async function syncWorkspaceSlot(
       const subject = getHeader(msg, 'Subject') || '(No subject)';
       const from = getHeader(msg, 'From') || 'Unknown sender';
       const isUnread = Boolean(msg.labelIds?.includes('UNREAD'));
-      if (isUnread) unreadCount += 1;
+      if (isUnread) fetchedUnreadCount += 1;
+
+      const internalMs = msg.internalDate ? Number(msg.internalDate) : Number.NaN;
+      const receivedIso =
+        Number.isFinite(internalMs) && internalMs > 0
+          ? new Date(internalMs).toISOString()
+          : '';
+
       items.push({
         accountSlot: slot,
         accountLabel: label,
@@ -205,13 +261,24 @@ export async function syncWorkspaceSlot(
         externalId: safeExternalId(msg.id, `mail-${items.length}`),
         title: subject.slice(0, 290),
         subtitle: `${isUnread ? 'Unread • ' : ''}${from}`.slice(0, 480),
-        url: safeHttpsUrl(`https://mail.google.com/mail/u/0/#inbox/${msg.id}`),
+        url: buildAccountGmailMessageUrl(email, msg.id),
+        ...(receivedIso ? { eventTime: receivedIso } : {}),
         priority: isUnread ? 'high' : inferPriority(`${subject} ${msg.snippet || ''}`),
         status: 'active',
         updatedAt: nowIso,
       });
     }
   }
+
+  // True inbox unread total from Gmail labels/INBOX metadata (clamped safely to Firestore rules max 100,000)
+  const labelUnread =
+    gmailLabelRes.status === 'fulfilled' && typeof gmailLabelRes.value.messagesUnread === 'number'
+      ? gmailLabelRes.value.messagesUnread
+      : null;
+  const unreadCount = Math.min(
+    100000,
+    Math.max(0, Math.round(labelUnread !== null ? labelUnread : fetchedUnreadCount))
+  );
 
   let upcomingEventsCount = 0;
   if (calRes.status === 'fulfilled' && calRes.value.items?.length) {

@@ -185,6 +185,45 @@ function resolveInitialTab(): NavTab {
   return raw && valid.includes(raw as NavTab) ? (raw as NavTab) : 'command';
 }
 
+interface PendingWatchSyncPayload {
+  date: string;
+  sleepHours: number | null;
+  restingHeartRate: number | null;
+  steps: number;
+  wakeIso: string;
+  origin: string;
+}
+
+function parseWatchSyncFromSearch(search: string): PendingWatchSyncPayload | null {
+  const params = new URLSearchParams(search);
+  if (params.get('watchSync') !== '1') return null;
+  const rawDate = (params.get('date') || '').trim();
+  const date = /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(rawDate) ? rawDate : getLocalDateISO();
+  const rawSleep = params.get('sleep');
+  const parsedSleep = rawSleep !== null && rawSleep !== '' ? Number(rawSleep) : Number.NaN;
+  const sleepHours = Number.isFinite(parsedSleep)
+    ? Math.max(0, Math.min(24, Math.round(parsedSleep * 10) / 10))
+    : null;
+  const rawRhr = params.get('rhr');
+  const parsedRhr = rawRhr !== null && rawRhr !== '' ? Number(rawRhr) : Number.NaN;
+  const restingHeartRate = Number.isFinite(parsedRhr)
+    ? Math.max(30, Math.min(220, Math.round(parsedRhr)))
+    : null;
+  const rawSteps = Number(params.get('steps') || 0);
+  const steps = Number.isFinite(rawSteps)
+    ? Math.max(0, Math.min(200000, Math.round(rawSteps)))
+    : 0;
+  if (sleepHours === null && restingHeartRate === null && steps <= 0) return null;
+  return {
+    date,
+    sleepHours,
+    restingHeartRate,
+    steps,
+    wakeIso: (params.get('wake') || '').trim().slice(0, 64),
+    origin: (params.get('origin') || 'Nothing Watch -> Health Connect').trim().slice(0, 80),
+  };
+}
+
 function formatTimeShort(iso?: string): string {
   if (!iso) return 'Anytime';
   const d = new Date(iso);
@@ -506,6 +545,77 @@ export default function App() {
     };
   }, []);
 
+  // Android Nothing Smartwatch -> Aurelia Web OS Cloud Bridge (?watchSync=1&...)
+  const [pendingWatchSync, setPendingWatchSync] = useState<PendingWatchSyncPayload | null>(() =>
+    typeof window !== 'undefined' ? parseWatchSyncFromSearch(window.location.search) : null
+  );
+
+  useEffect(() => {
+    if (!pendingWatchSync || !authReady) return;
+    if (!user) {
+      setStatusMessage(
+        `Nothing Smartwatch data received (${pendingWatchSync.sleepHours !== null ? `${pendingWatchSync.sleepHours}h sleep, ` : ''}${pendingWatchSync.steps.toLocaleString()} steps). Sign in with Google to save it permanently to Aurelia OS Cloud.`
+      );
+      return;
+    }
+
+    let cancelled = false;
+    const payload = pendingWatchSync;
+    const existingForDate = healthLogs.find((h) => h.date === payload.date);
+    const finalSleep = payload.sleepHours ?? existingForDate?.sleepHours ?? 0;
+    const finalRhr = payload.restingHeartRate ?? existingForDate?.restingHeartRate ?? 60;
+    const finalSteps = Math.max(payload.steps, existingForDate?.steps ?? 0);
+    const nowIso = new Date().toISOString();
+    const logId = `${user.uid}_${payload.date}`;
+    const noteParts = [`Synced from Android Companion (${payload.origin})`];
+    if (payload.wakeIso) noteParts.push(`Wake: ${payload.wakeIso}`);
+
+    setDoc(doc(db, 'healthLogs', logId), {
+      ownerId: user.uid,
+      date: payload.date,
+      steps: Math.max(0, Math.min(200000, Math.round(finalSteps))),
+      activeMinutes: existingForDate?.activeMinutes ?? Math.min(180, Math.round(finalSteps / 140)),
+      restingHeartRate: Math.max(30, Math.min(220, Math.round(finalRhr))),
+      sleepHours: Math.max(0, Math.min(24, Number(finalSleep))),
+      workoutType: existingForDate?.workoutType || 'Nothing Watch Sync',
+      workoutMinutes: existingForDate?.workoutMinutes ?? 0,
+      energyLevel: existingForDate?.energyLevel ?? (finalSleep >= 7 ? 4 : 3),
+      source: 'nothing_watch_health_connect',
+      notes: noteParts.join(' • ').slice(0, 1000),
+      updatedAt: nowIso,
+    })
+      .then(() => {
+        if (cancelled) return;
+        setPendingWatchSync(null);
+        setHealthDate(payload.date);
+        setHealthSleep(String(finalSleep));
+        setHealthRhr(String(finalRhr));
+        setHealthSteps(String(finalSteps));
+        if (typeof window !== 'undefined') {
+          const clean = new URL(window.location.href);
+          for (const k of ['watchSync', 'date', 'sleep', 'rhr', 'steps', 'wake', 'origin']) {
+            clean.searchParams.delete(k);
+          }
+          window.history.replaceState({}, '', clean.pathname + clean.search + clean.hash);
+        }
+        setStatusMessage(
+          `Synced Nothing Smartwatch to Aurelia OS Cloud (${payload.date}): ${finalSleep}h sleep • ${finalRhr} bpm RHR • ${finalSteps.toLocaleString()} steps.`
+        );
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setPendingWatchSync(null);
+          setAlertMessage(
+            `Watch sync save failed: ${err instanceof Error ? err.message : String(err)}`
+          );
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [pendingWatchSync, authReady, user, healthLogs]);
+
   async function ensureSignedIn(): Promise<User | null> {
     if (auth.currentUser) return auth.currentUser;
     setAlertMessage(null);
@@ -539,8 +649,26 @@ export default function App() {
   const conflicts = useMemo(() => detectScheduleConflicts(items), [items]);
   const latestHealth = healthLogs[0] || null;
   const openReminders = useMemo(() => reminders.filter((r) => !r.completed), [reminders]);
+  const allEmailItems = useMemo(
+    () => items.filter((i) => i.kind === 'email' && i.status === 'active'),
+    [items]
+  );
+  const unreadEmailItems = useMemo(
+    () => allEmailItems.filter((i) => Boolean(i.subtitle?.startsWith('Unread'))),
+    [allEmailItems]
+  );
+  const totalUnreadEmails = useMemo(() => {
+    const accountSum = accounts.reduce((sum, a) => sum + (a.unreadCount || 0), 0);
+    return Math.max(accountSum, unreadEmailItems.length);
+  }, [accounts, unreadEmailItems.length]);
   const highPriorityEmails = useMemo(
-    () => items.filter((i) => i.kind === 'email' && i.priority === 'high' && i.status === 'active'),
+    () =>
+      items.filter(
+        (i) =>
+          i.kind === 'email' &&
+          i.status === 'active' &&
+          (i.priority === 'high' || Boolean(i.subtitle?.startsWith('Unread')))
+      ),
     [items]
   );
   const upcomingEvents = useMemo(
@@ -1520,6 +1648,7 @@ export default function App() {
 
     setAutoSyncing(true);
     let refreshedCount = 0;
+    const collectedWarnings: string[] = [];
     try {
       for (const slot of liveSlots) {
         try {
@@ -1552,6 +1681,9 @@ export default function App() {
           }
           await batch.commit();
           refreshedCount += 1;
+          if (synced.warnings.length > 0) {
+            collectedWarnings.push(`${label}: ${synced.warnings.join('; ')}`);
+          }
         } catch {
           // Silent pulse ignores expired tokens so it never triggers surprise popups
         }
@@ -1561,6 +1693,9 @@ export default function App() {
         const nowMs = Date.now();
         lastAutoSyncMsRef.current = nowMs;
         setLastAutoSyncAt(new Date(nowMs).toISOString());
+      }
+      if (collectedWarnings.length > 0) {
+        setAlertMessage(`Auto-sync API warning: ${collectedWarnings.join(' | ')}`);
       }
     } finally {
       setAutoSyncing(false);
@@ -2518,7 +2653,10 @@ export default function App() {
                   </p>
                   <p className="atelier-kpi-value mt-2">{accounts.length} / 3</p>
                   <p className="mt-1.5 text-xs text-slate-400">
-                    {liveAccountsCount} live • {highPriorityEmails.length} priority email(s)
+                    {liveAccountsCount} live •{' '}
+                    <span className={totalUnreadEmails > 0 ? 'font-semibold text-[#d8a84e]' : ''}>
+                      {totalUnreadEmails.toLocaleString()} unread email(s)
+                    </span>
                   </p>
                 </div>
                 <div className="p-5">
@@ -2568,6 +2706,158 @@ export default function App() {
                   </p>
                 </div>
               </div>
+
+              {/* Live Unread Gmail & 3-Account Inbox Panel (semantic <article> card per Modern Web Guidance) */}
+              <article className="atelier-surface space-y-4 rounded-2xl p-5">
+                <header className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-[#d8a84e]">
+                      Live 3-Account Gmail Inbox
+                    </p>
+                    <h2 className="mt-1 flex items-center gap-2 text-base font-semibold text-slate-100">
+                      <Mail className="h-4 w-4 text-[#d8a84e]" aria-hidden="true" />
+                      <span>Unread &amp; Recent Emails</span>
+                      <span className="rounded-full border border-[#d8a84e]/40 bg-[#d8a84e]/15 px-2.5 py-0.5 text-xs font-semibold text-[#f4dfb4]">
+                        {totalUnreadEmails.toLocaleString()} Unread
+                      </span>
+                    </h2>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    {liveAccountsCount > 0 && (
+                      <button
+                        type="button"
+                        disabled={autoSyncing}
+                        onClick={() => void silentSyncAllConnectedSlots()}
+                        className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-[#d8a84e] px-3 py-1.5 text-xs font-semibold text-[#0a0a0c] transition hover:bg-[#e5bc6c] disabled:opacity-50"
+                      >
+                        <RefreshCw
+                          className={`h-3.5 w-3.5 ${autoSyncing ? 'animate-spin' : ''}`}
+                          aria-hidden="true"
+                        />
+                        <span>{autoSyncing ? 'Refreshing...' : 'Refresh Gmail Now'}</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('workspace')}
+                      className="cursor-pointer rounded-xl border border-white/[0.12] bg-white/[0.03] px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-white/[0.08]"
+                    >
+                      Manage 3 Accounts
+                    </button>
+                  </div>
+                </header>
+
+                {/* Per-Account Unread Chips + 1-Tap Reconnect when browser session tokens expired */}
+                {accounts.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    {accounts.map((acc) => {
+                      const isLive = connectedSlots[acc.slot];
+                      return (
+                        <div
+                          key={acc.id}
+                          className="atelier-well flex flex-wrap items-center gap-2 rounded-xl px-3 py-1.5 text-xs"
+                        >
+                          <span
+                            className={`h-2 w-2 rounded-full ${
+                              isLive ? 'bg-emerald-400' : 'bg-amber-400'
+                            }`}
+                            aria-hidden="true"
+                          />
+                          <span className="font-semibold text-slate-100">{acc.label}</span>
+                          <span className="atelier-mono font-bold text-[#d8a84e]">
+                            {(acc.unreadCount || 0).toLocaleString()} unread
+                          </span>
+                          {acc.lastSyncedAt && (
+                            <span className="text-[11px] text-slate-500">
+                              • {formatTimeShort(acc.lastSyncedAt)}
+                            </span>
+                          )}
+                          {!isLive && (
+                            <button
+                              type="button"
+                              disabled={syncingSlot !== null}
+                              onClick={() => void handleConnectAndSyncSlot(acc.slot, false)}
+                              className="ml-1 cursor-pointer rounded-lg border border-[#d8a84e]/45 bg-[#d8a84e]/15 px-2 py-0.5 text-[11px] font-semibold text-[#f4dfb4] transition hover:bg-[#d8a84e]/25 disabled:opacity-50"
+                            >
+                              {syncingSlot === acc.slot ? 'Syncing...' : '1-Tap Reconnect'}
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {accounts.length > 0 && liveAccountsCount < accounts.length && (
+                  <p className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2 text-xs text-amber-200">
+                    For security, Google OAuth access tokens stay in browser memory only and expire after ~55 min or a page reload. Tap{' '}
+                    <strong className="text-amber-100">1-Tap Reconnect</strong> above to pull all brand-new unread emails and resume automatic 12-min background sync.
+                  </p>
+                )}
+
+                {/* Unread & Recent Emails List */}
+                {(unreadEmailItems.length > 0 || allEmailItems.length > 0) ? (
+                  <ul role="list" className="space-y-2">
+                    {(unreadEmailItems.length > 0 ? unreadEmailItems : allEmailItems)
+                      .slice(0, 8)
+                      .map((emailItem) => {
+                        const isUnread = Boolean(emailItem.subtitle?.startsWith('Unread'));
+                        return (
+                          <li
+                            key={emailItem.id}
+                            className="atelier-well flex flex-wrap items-center justify-between gap-3 rounded-xl px-3.5 py-2.5"
+                          >
+                            <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                              <span
+                                className={`mt-1.5 h-2 w-2 shrink-0 rounded-full ${
+                                  isUnread ? 'bg-[#d8a84e]' : 'bg-slate-600'
+                                }`}
+                                aria-hidden="true"
+                              />
+                              <div className="min-w-0 flex-1">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <p className="truncate text-sm font-semibold text-slate-100">
+                                    {emailItem.title}
+                                  </p>
+                                  {isUnread && (
+                                    <span className="rounded-full bg-[#d8a84e]/20 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-[#f4dfb4]">
+                                      Unread
+                                    </span>
+                                  )}
+                                </div>
+                                <p className="mt-0.5 truncate text-xs text-slate-400">
+                                  <span className="font-medium text-[#d8a84e]">
+                                    {emailItem.accountLabel}
+                                  </span>{' '}
+                                  • {emailItem.subtitle?.replace(/^Unread • /, '') || emailItem.accountEmail}
+                                  {emailItem.eventTime ? ` • ${formatTimeShort(emailItem.eventTime)}` : ''}
+                                </p>
+                              </div>
+                            </div>
+                            {emailItem.url && (
+                              <a
+                                href={emailItem.url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-white/[0.12] bg-white/[0.03] px-2.5 py-1 text-xs font-medium text-slate-200 transition hover:bg-white/[0.08]"
+                              >
+                                <span>Open</span>
+                                <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                              </a>
+                            )}
+                          </li>
+                        );
+                      })}
+                  </ul>
+                ) : (
+                  <p className="rounded-xl border border-white/[0.08] bg-[#0e0e11]/70 px-4 py-4 text-xs text-slate-400">
+                    {accounts.length === 0
+                      ? 'No Gmail accounts connected yet. Open 3-Account Hub to link your 3 Google accounts and pull live unread emails.'
+                      : 'No emails cached yet — tap 1-Tap Reconnect above to pull your newest unread inbox messages.'}
+                  </p>
+                )}
+              </article>
 
               {/* Smart Daily To-Do List with Next-Day Selective Carry-Over */}
               <DailyTodoListCard
@@ -2883,14 +3173,27 @@ export default function App() {
                           className="w-full rounded-lg border border-white/[0.1] bg-[#0e0e11] px-3 py-1.5 text-sm font-semibold text-slate-100 focus:border-[#d8a84e] focus:outline-none"
                         />
 
-                        <p className="truncate text-xs text-slate-400">
-                          {saved ? saved.email : 'No account synced yet'}
-                        </p>
+                        <div className="space-y-0.5">
+                          <p className="truncate text-xs text-slate-300">
+                            {saved ? saved.email : 'No account synced yet'}
+                          </p>
+                          {saved?.lastSyncedAt && (
+                            <p className="text-[11px] text-slate-500">
+                              Last synced {formatTimeShort(saved.lastSyncedAt)}
+                            </p>
+                          )}
+                        </div>
 
                         {saved && (
                           <div className="atelier-well grid grid-cols-3 gap-2 rounded-xl p-2.5 text-center">
                             <div>
-                              <p className="atelier-mono text-sm font-bold text-slate-100">{saved.unreadCount}</p>
+                              <p
+                                className={`atelier-mono text-sm font-bold ${
+                                  saved.unreadCount > 0 ? 'text-[#d8a84e]' : 'text-slate-100'
+                                }`}
+                              >
+                                {saved.unreadCount.toLocaleString()}
+                              </p>
                               <p className="text-[10px] text-slate-400">Unread</p>
                             </div>
                             <div>
@@ -2950,80 +3253,110 @@ export default function App() {
                 })}
               </div>
 
-              {/* Connection Diagnostics */}
-              <div className="atelier-surface rounded-2xl p-5">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div>
-                    <h3 className="text-sm font-semibold text-slate-100">Connection Diagnostics</h3>
-                    <p className="text-xs text-slate-400">
-                      Quick check when linking your 3 Google accounts (Gmail, Calendar, Drive, Tasks).
-                    </p>
+              {/* Unified Activity Feed (elevated directly below account slots so unread emails are immediately visible) */}
+              <article className="atelier-surface rounded-2xl p-5">
+                <header className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-sm font-semibold text-slate-100">
+                      Unified Activity Feed ({filteredItems.length})
+                    </h3>
+                    <span className="rounded-full border border-[#d8a84e]/35 bg-[#d8a84e]/15 px-2.5 py-0.5 text-[11px] font-semibold text-[#f4dfb4]">
+                      {totalUnreadEmails.toLocaleString()} Total Unread
+                    </span>
                   </div>
-                  <span
-                    className={`rounded-full px-2.5 py-1 text-[11px] font-semibold ${
-                      isClientIdConfigured()
-                        ? 'bg-emerald-500/15 text-emerald-300'
-                        : 'bg-amber-500/15 text-amber-300'
-                    }`}
-                  >
-                    {isClientIdConfigured() ? 'Client ID Ready' : 'Client ID Missing'}
-                  </span>
-                </div>
+                  <div className="flex flex-wrap gap-2">
+                    <select
+                      aria-label="Filter unified feed by account"
+                      value={filterSlot}
+                      onChange={(e) => setFilterSlot(Number(e.target.value) as 0 | AccountSlot)}
+                      className="rounded-lg border border-white/[0.1] bg-[#0e0e11] px-2.5 py-1.5 text-xs text-slate-200"
+                    >
+                      <option value={0}>All Accounts</option>
+                      <option value={1}>Slot 1: {slotLabels[1]}</option>
+                      <option value={2}>Slot 2: {slotLabels[2]}</option>
+                      <option value={3}>Slot 3: {slotLabels[3]}</option>
+                    </select>
+                    <select
+                      aria-label="Filter unified feed by type"
+                      value={filterKind}
+                      onChange={(e) =>
+                        setFilterKind(e.target.value as 'all' | WorkspaceItemKind)
+                      }
+                      className="rounded-lg border border-white/[0.1] bg-[#0e0e11] px-2.5 py-1.5 text-xs text-slate-200"
+                    >
+                      <option value="all">All Types</option>
+                      <option value="email">Emails</option>
+                      <option value="meet">Google Meet</option>
+                      <option value="event">Calendar</option>
+                      <option value="drive">Drive</option>
+                      <option value="task">Tasks</option>
+                    </select>
+                  </div>
+                </header>
 
-                <div className="mt-4 grid gap-3 md:grid-cols-2">
-                  <div className="atelier-well rounded-xl p-3 text-xs">
-                    <p className="text-slate-400">Current Origin (add to Authorized JavaScript origins)</p>
-                    <div className="mt-1.5 flex items-center justify-between gap-2">
-                      <code className="truncate font-mono text-[#d8a84e]">
-                        {window.location.origin}
-                      </code>
-                      <button
-                        type="button"
-                        onClick={() => void copyWithFeedback('origin', window.location.origin)}
-                        className="shrink-0 cursor-pointer rounded-md border border-white/[0.12] px-2 py-1 text-[10px] font-medium text-slate-200 hover:bg-white/[0.08]"
+                <ul role="list" className="mt-4 space-y-2">
+                  {filteredItems.map((item) => {
+                    const isUnreadMail =
+                      item.kind === 'email' && Boolean(item.subtitle?.startsWith('Unread'));
+                    return (
+                      <li
+                        key={item.id}
+                        className="atelier-well flex flex-wrap items-center justify-between gap-3 rounded-xl p-3"
                       >
-                        {copiedKey === 'origin' ? 'Copied' : 'Copy'}
-                      </button>
-                    </div>
-                  </div>
-                  <div className="atelier-well rounded-xl p-3 text-xs">
-                    <p className="text-slate-400">Active OAuth Web Client ID</p>
-                    <code className="mt-1.5 block truncate font-mono text-slate-200">
-                      {resolveClientId() || 'Not configured'}
-                    </code>
-                  </div>
-                </div>
-
-                <details className="mt-3 rounded-xl border border-white/[0.08] bg-[#0e0e11]/70 px-3.5 py-2.5 text-[11px] text-slate-300">
-                  <summary className="cursor-pointer select-none font-medium text-slate-400 hover:text-slate-200">
-                    Troubleshooting reference (expand only if you see an error during sign-in)
-                  </summary>
-                  <div className="mt-3 grid gap-2 md:grid-cols-3">
-                    <div className="atelier-well rounded-lg p-2.5">
-                      <p className="font-semibold text-slate-200">If you see Error 400: origin_mismatch</p>
-                      <p className="mt-1 text-slate-400">
-                        Paste the exact Current Origin above into Google Auth Platform → Clients → Authorized JavaScript origins.
-                      </p>
-                    </div>
-                    <div className="atelier-well rounded-lg p-2.5">
-                      <p className="font-semibold text-slate-200">If you see Error 403: access_denied</p>
-                      <p className="mt-1 text-slate-400">
-                        Add all 3 Gmail accounts under Google Auth Platform → Audience → Test users.
-                      </p>
-                    </div>
-                    <div className="atelier-well rounded-lg p-2.5">
-                      <p className="font-semibold text-slate-200">If you see 403 API not enabled</p>
-                      <p className="mt-1 text-slate-400">
-                        Enable Gmail, Google Calendar, Google Drive, and Google Tasks APIs in your OAuth project.
-                      </p>
-                    </div>
-                  </div>
-                </details>
-
-                <p className="mt-3 text-[11px] text-slate-500">
-                  Requested scopes ({SCOPES.length}): {SCOPES.map((s) => s.split('/').pop()).join(', ')}
-                </p>
-              </div>
+                        <div className="flex min-w-0 flex-1 items-start gap-3">
+                          <div className="mt-0.5">{kindIcon(item.kind)}</div>
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <p className="truncate text-sm font-medium text-slate-100">
+                                {item.title}
+                              </p>
+                              {isUnreadMail && (
+                                <span className="rounded-full bg-[#d8a84e]/20 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-[#f4dfb4]">
+                                  Unread
+                                </span>
+                              )}
+                            </div>
+                            <p className="truncate text-xs text-slate-400">
+                              <span className="font-semibold text-[#d8a84e]">
+                                {item.accountLabel}
+                              </span>{' '}
+                              • {item.subtitle || item.accountEmail}
+                              {item.eventTime ? ` • ${formatTimeShort(item.eventTime)}` : ''}
+                            </p>
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          {item.meetLink && (
+                            <a
+                              href={item.meetLink}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 rounded-lg bg-emerald-500/20 px-2.5 py-1 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/30"
+                            >
+                              <Video className="h-3 w-3" /> Join Meet
+                            </a>
+                          )}
+                          {item.url && (
+                            <a
+                              href={item.url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 rounded-lg border border-white/[0.1] px-2.5 py-1 text-xs text-slate-300 hover:bg-white/[0.06]"
+                            >
+                              Open <ExternalLink className="h-3 w-3" />
+                            </a>
+                          )}
+                        </div>
+                      </li>
+                    );
+                  })}
+                  {filteredItems.length === 0 && (
+                    <li className="py-6 text-center text-xs text-slate-500">
+                      Connect or reconnect one or more Google accounts above to populate your live inbox &amp; schedule feed.
+                    </li>
+                  )}
+                </ul>
+              </article>
 
               {/* Guarded Create Actions */}
               <div className="grid gap-4 md:grid-cols-2">
@@ -3109,87 +3442,79 @@ export default function App() {
                 </form>
               </div>
 
-              {/* Unified Feed */}
+              {/* Connection Diagnostics */}
               <div className="atelier-surface rounded-2xl p-5">
                 <div className="flex flex-wrap items-center justify-between gap-3">
-                  <h3 className="text-sm font-semibold text-slate-100">
-                    Unified Activity Feed ({filteredItems.length})
-                  </h3>
-                  <div className="flex flex-wrap gap-2">
-                    <select
-                      value={filterSlot}
-                      onChange={(e) => setFilterSlot(Number(e.target.value) as 0 | AccountSlot)}
-                      className="rounded-lg border border-white/[0.1] bg-[#0e0e11] px-2.5 py-1.5 text-xs text-slate-200"
-                    >
-                      <option value={0}>All Accounts</option>
-                      <option value={1}>Slot 1: {slotLabels[1]}</option>
-                      <option value={2}>Slot 2: {slotLabels[2]}</option>
-                      <option value={3}>Slot 3: {slotLabels[3]}</option>
-                    </select>
-                    <select
-                      value={filterKind}
-                      onChange={(e) =>
-                        setFilterKind(e.target.value as 'all' | WorkspaceItemKind)
-                      }
-                      className="rounded-lg border border-white/[0.1] bg-[#0e0e11] px-2.5 py-1.5 text-xs text-slate-200"
-                    >
-                      <option value="all">All Types</option>
-                      <option value="email">Emails</option>
-                      <option value="meet">Google Meet</option>
-                      <option value="event">Calendar</option>
-                      <option value="drive">Drive</option>
-                      <option value="task">Tasks</option>
-                    </select>
+                  <div>
+                    <h3 className="text-sm font-semibold text-slate-100">Connection Diagnostics</h3>
+                    <p className="text-xs text-slate-400">
+                      Quick check when linking your 3 Google accounts (Gmail, Calendar, Drive, Tasks).
+                    </p>
+                  </div>
+                  <span
+                    className={`rounded-full px-2.5 py-1 text-[11px] font-semibold ${
+                      isClientIdConfigured()
+                        ? 'bg-emerald-500/15 text-emerald-300'
+                        : 'bg-amber-500/15 text-amber-300'
+                    }`}
+                  >
+                    {isClientIdConfigured() ? 'Client ID Ready' : 'Client ID Missing'}
+                  </span>
+                </div>
+
+                <div className="mt-4 grid gap-3 md:grid-cols-2">
+                  <div className="atelier-well rounded-xl p-3 text-xs">
+                    <p className="text-slate-400">Current Origin (add to Authorized JavaScript origins)</p>
+                    <div className="mt-1.5 flex items-center justify-between gap-2">
+                      <code className="truncate font-mono text-[#d8a84e]">
+                        {window.location.origin}
+                      </code>
+                      <button
+                        type="button"
+                        onClick={() => void copyWithFeedback('origin', window.location.origin)}
+                        className="shrink-0 cursor-pointer rounded-md border border-white/[0.12] px-2 py-1 text-[10px] font-medium text-slate-200 hover:bg-white/[0.08]"
+                      >
+                        {copiedKey === 'origin' ? 'Copied' : 'Copy'}
+                      </button>
+                    </div>
+                  </div>
+                  <div className="atelier-well rounded-xl p-3 text-xs">
+                    <p className="text-slate-400">Active OAuth Web Client ID</p>
+                    <code className="mt-1.5 block truncate font-mono text-slate-200">
+                      {resolveClientId() || 'Not configured'}
+                    </code>
                   </div>
                 </div>
 
-                <div className="mt-4 space-y-2">
-                  {filteredItems.map((item) => (
-                    <div
-                      key={item.id}
-                      className="atelier-well flex flex-wrap items-center justify-between gap-3 rounded-xl p-3"
-                    >
-                      <div className="flex min-w-0 flex-1 items-start gap-3">
-                        <div className="mt-0.5">{kindIcon(item.kind)}</div>
-                        <div className="min-w-0">
-                          <p className="truncate text-sm font-medium text-slate-100">{item.title}</p>
-                          <p className="truncate text-xs text-slate-400">
-                            <span className="font-semibold text-[#d8a84e]">{item.accountLabel}</span>{' '}
-                            • {item.subtitle || item.accountEmail}
-                            {item.eventTime ? ` • ${formatTimeShort(item.eventTime)}` : ''}
-                          </p>
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        {item.meetLink && (
-                          <a
-                            href={item.meetLink}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1 rounded-lg bg-emerald-500/20 px-2.5 py-1 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/30"
-                          >
-                            <Video className="h-3 w-3" /> Join Meet
-                          </a>
-                        )}
-                        {item.url && (
-                          <a
-                            href={item.url}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1 rounded-lg border border-white/[0.1] px-2.5 py-1 text-xs text-slate-300 hover:bg-white/[0.06]"
-                          >
-                            Open <ExternalLink className="h-3 w-3" />
-                          </a>
-                        )}
-                      </div>
+                <details className="mt-3 rounded-xl border border-white/[0.08] bg-[#0e0e11]/70 px-3.5 py-2.5 text-[11px] text-slate-300">
+                  <summary className="cursor-pointer select-none font-medium text-slate-400 hover:text-slate-200">
+                    Troubleshooting reference (expand only if you see an error during sign-in)
+                  </summary>
+                  <div className="mt-3 grid gap-2 md:grid-cols-3">
+                    <div className="atelier-well rounded-lg p-2.5">
+                      <p className="font-semibold text-slate-200">If you see Error 400: origin_mismatch</p>
+                      <p className="mt-1 text-slate-400">
+                        Paste the exact Current Origin above into Google Auth Platform → Clients → Authorized JavaScript origins.
+                      </p>
                     </div>
-                  ))}
-                  {filteredItems.length === 0 && (
-                    <p className="py-6 text-center text-xs text-slate-500">
-                      Connect one or more Google accounts above to populate your unified feed.
-                    </p>
-                  )}
-                </div>
+                    <div className="atelier-well rounded-lg p-2.5">
+                      <p className="font-semibold text-slate-200">If you see Error 403: access_denied</p>
+                      <p className="mt-1 text-slate-400">
+                        Add all 3 Gmail accounts under Google Auth Platform → Audience → Test users.
+                      </p>
+                    </div>
+                    <div className="atelier-well rounded-lg p-2.5">
+                      <p className="font-semibold text-slate-200">If you see 403 API not enabled</p>
+                      <p className="mt-1 text-slate-400">
+                        Enable Gmail, Google Calendar, Google Drive, and Google Tasks APIs in your OAuth project.
+                      </p>
+                    </div>
+                  </div>
+                </details>
+
+                <p className="mt-3 text-[11px] text-slate-500">
+                  Requested scopes ({SCOPES.length}): {SCOPES.map((s) => s.split('/').pop()).join(', ')}
+                </p>
               </div>
             </div>
           )}

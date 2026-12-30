@@ -37,49 +37,101 @@ class WakeUpCheckWorker(
         val ritualPrefs = store.loadRitualPrefs()
         val zoneId = ZoneId.systemDefault()
         val timeFmt = DateTimeFormatter.ofPattern("h:mm a").withZone(zoneId)
-        val nowClock = timeFmt.format(Instant.now())
+        val nowInstant = Instant.now()
+        val nowClock = timeFmt.format(nowInstant)
+        val today = LocalDate.now(zoneId)
+        val todayIso = today.toString()
 
         val snapshot = healthManager.readLatestWatchSnapshot(zoneId)
-            ?: return Result.success()
+        val existing = store.loadWidgetState()
 
-        val readiness = ReadinessEngine.evaluate(
-            sleepHours = snapshot.sleepHours,
-            restingHeartRate = snapshot.restingHeartRate,
-        )
-
-        val wakeInstant = snapshot.wakeUpTimeIso?.let { runCatching { Instant.parse(it) }.getOrNull() }
-        val wakeClockLabel = wakeInstant?.let { timeFmt.format(it) } ?: "No sleep session yet"
-
-        val dayIndex = LocalDate.now(zoneId).dayOfYear
+        val dayIndex = today.dayOfYear
         val dailyAffirmation = ritualPrefs.affirmations
             .ifEmpty { listOf("I wake up focused, energized, and in full command of my day.") }
             .let { it[dayIndex % it.size] }
 
-        // Fire the watch-mirrored Morning Exercise + Affirmations reminder once per day on wake-up
-        if (wakeInstant != null && WakeUpDetector.shouldTriggerMorningRitual(wakeInstant, ritualPrefs, zoneId)) {
-            WakeUpNotifier.showMorningWakeUpNotification(
+        // If Health Connect is unavailable/blocked in background, still fire guaranteed morning backup alert
+        if (snapshot == null) {
+            if (WakeUpDetector.shouldTriggerFallbackMorningRitual(nowInstant, ritualPrefs, zoneId, today)) {
+                val fallbackReadiness = ReadinessEngine.evaluate(
+                    sleepHours = if (existing.hasRealSleepData) existing.sleepHours else 7.0,
+                    restingHeartRate = if (existing.hasRealRhrData) existing.restingHeartRate else 60,
+                )
+                val sent = WakeUpNotifier.showMorningWakeUpNotification(
+                    context = applicationContext,
+                    wakeClockLabel = "${ritualPrefs.fallbackClockLabel} Morning Backup",
+                    readiness = fallbackReadiness,
+                    affirmations = ritualPrefs.affirmations,
+                )
+                if (sent) store.markTriggeredForDate(todayIso)
+            }
+            return Result.success()
+        }
+
+        val effectiveSleep = if (snapshot.hasRealSleepData) snapshot.sleepHours else existing.sleepHours
+        val effectiveRhr = if (snapshot.hasRealRhrData) snapshot.restingHeartRate else existing.restingHeartRate
+        val hasAnySleep = snapshot.hasRealSleepData || existing.hasRealSleepData
+        val hasAnyRhr = snapshot.hasRealRhrData || existing.hasRealRhrData
+
+        val readiness = ReadinessEngine.evaluate(
+            sleepHours = if (hasAnySleep && effectiveSleep > 0.0) effectiveSleep else 7.0,
+            restingHeartRate = if (hasAnyRhr && effectiveRhr in 30..220) effectiveRhr else 60,
+        )
+
+        val wakeInstant = snapshot.wakeUpTimeIso?.let { runCatching { Instant.parse(it) }.getOrNull() }
+        val wakeClockLabel = wakeInstant?.let { timeFmt.format(it) }
+            ?: if (existing.hasRealSleepData) existing.wakeUpClockLabel else "Waiting for Nothing X"
+
+        // Trigger #1: Immediate Watch Wake-Up when Nothing X writes today's SleepSessionRecord
+        val watchTriggered = wakeInstant != null &&
+            WakeUpDetector.shouldTriggerMorningRitual(wakeInstant, ritualPrefs, zoneId, today)
+        // Trigger #2: Guaranteed Morning Backup Alert if Nothing X hasn't synced sleep by fallback time
+        val fallbackTriggered = !watchTriggered &&
+            WakeUpDetector.shouldTriggerFallbackMorningRitual(nowInstant, ritualPrefs, zoneId, today)
+
+        if (watchTriggered || fallbackTriggered) {
+            val alertLabel = if (watchTriggered) wakeClockLabel else "${ritualPrefs.fallbackClockLabel} Morning Alert"
+            val sent = WakeUpNotifier.showMorningWakeUpNotification(
                 context = applicationContext,
-                wakeClockLabel = wakeClockLabel,
+                wakeClockLabel = alertLabel,
                 readiness = readiness,
                 affirmations = ritualPrefs.affirmations,
             )
-            store.markTriggeredForDate(snapshot.dateIso)
+            if (sent) {
+                store.markTriggeredForDate(todayIso)
+            }
         }
 
-        val existing = store.loadWidgetState()
+        val diagnostic = when {
+            snapshot.readErrorMessage != null -> snapshot.readErrorMessage
+            snapshot.hasRealSleepData ->
+                "Live Health Connect sleep (${"%.1f".format(snapshot.sleepHours)}h from ${snapshot.sleepOriginPackage ?: "Nothing Watch"}, ${snapshot.sleepSessionsFound} session(s))."
+            !snapshot.hasBackgroundPermission ->
+                "Background Health Connect read is OFF — open Health Connect Settings and allow Background Access for Aurelia OS."
+            else ->
+                "0 Sleep sessions in Health Connect (36h). Open Nothing X -> Profile -> Health Connect -> turn Sleep ON, then tap Sync Watch."
+        }
+
         store.saveWidgetState(
             WidgetDashboardState(
                 wakeUpClockLabel = wakeClockLabel,
-                readinessScore = readiness.score,
+                readinessScore = if (hasAnySleep) readiness.score else 0,
                 readinessBand = readiness.band,
-                sleepHours = snapshot.sleepHours,
-                restingHeartRate = snapshot.restingHeartRate,
-                steps = snapshot.steps,
+                sleepHours = if (hasAnySleep) effectiveSleep else 0.0,
+                restingHeartRate = if (hasAnyRhr) effectiveRhr else 0,
+                steps = if (snapshot.hasRealStepsData) snapshot.steps else existing.steps,
                 workoutTitle = "${readiness.workoutTitle} (${readiness.workoutDurationMin}m)",
                 morningAffirmation = dailyAffirmation,
                 nextMeetingSummary = existing.nextMeetingSummary,
                 openRemindersCount = existing.openRemindersCount,
-                lastUpdatedLabel = "Synced $nowClock",
+                lastUpdatedLabel = "Checked $nowClock",
+                hasRealSleepData = hasAnySleep,
+                hasRealRhrData = hasAnyRhr,
+                sleepSessionsFound = snapshot.sleepSessionsFound,
+                sleepOriginLabel = snapshot.sleepOriginPackage ?: existing.sleepOriginLabel,
+                lastWakeIso = snapshot.wakeUpTimeIso ?: existing.lastWakeIso,
+                lastSyncDateIso = snapshot.dateIso,
+                lastSyncDiagnostic = diagnostic,
             )
         )
 

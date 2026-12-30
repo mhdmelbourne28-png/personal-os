@@ -833,6 +833,14 @@ export function VideoStudioHub({
             />
           </div>
           <a
+            href="/downloads/aurelia-3d-cinema-studio-skill.zip"
+            download="aurelia-3d-cinema-studio-skill.zip"
+            className="inline-flex items-center gap-1.5 rounded-xl border border-[#d8a84e]/40 bg-[#d8a84e]/15 px-3.5 py-2 text-xs font-semibold text-[#f4dfb4] transition hover:bg-[#d8a84e]/25"
+          >
+            <Download className="h-3.5 w-3.5 text-[#d8a84e]" aria-hidden="true" />
+            <span>Download Skill (.zip)</span>
+          </a>
+          <a
             href="https://flow.google.com/"
             target="_blank"
             rel="noopener noreferrer"

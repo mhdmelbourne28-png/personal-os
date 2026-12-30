@@ -31,10 +31,13 @@ class RitualStore(context: Context) {
         }
 
         return MorningRitualPrefs(
-            windowStartHour = prefs.getInt(KEY_WIN_START_H, 5),
-            windowStartMinute = prefs.getInt(KEY_WIN_START_M, 0),
-            windowEndHour = prefs.getInt(KEY_WIN_END_H, 10),
+            windowStartHour = prefs.getInt(KEY_WIN_START_H, 4),
+            windowStartMinute = prefs.getInt(KEY_WIN_START_M, 30),
+            windowEndHour = prefs.getInt(KEY_WIN_END_H, 12),
             windowEndMinute = prefs.getInt(KEY_WIN_END_M, 30),
+            fallbackEnabled = prefs.getBoolean(KEY_FALLBACK_ENABLED, true),
+            fallbackHour = prefs.getInt(KEY_FALLBACK_H, 7),
+            fallbackMinute = prefs.getInt(KEY_FALLBACK_M, 0),
             affirmations = list.ifEmpty { MorningRitualPrefs.DEFAULT_AFFIRMATIONS },
             lastTriggeredDate = prefs.getString(KEY_LAST_TRIGGER_DATE, null),
             backendBaseUrl = prefs.getString(KEY_BASE_URL, DEFAULT_BASE_URL) ?: DEFAULT_BASE_URL,
@@ -51,6 +54,9 @@ class RitualStore(context: Context) {
             .putInt(KEY_WIN_START_M, ritual.windowStartMinute)
             .putInt(KEY_WIN_END_H, ritual.windowEndHour)
             .putInt(KEY_WIN_END_M, ritual.windowEndMinute)
+            .putBoolean(KEY_FALLBACK_ENABLED, ritual.fallbackEnabled)
+            .putInt(KEY_FALLBACK_H, ritual.fallbackHour)
+            .putInt(KEY_FALLBACK_M, ritual.fallbackMinute)
             .putString(KEY_AFFIRMATIONS, arr.toString())
             .putString(KEY_LAST_TRIGGER_DATE, ritual.lastTriggeredDate)
             .putString(KEY_BASE_URL, ritual.backendBaseUrl)
@@ -99,24 +105,37 @@ class RitualStore(context: Context) {
     }
 
     fun loadWidgetState(): WidgetDashboardState {
-        val bandName = prefs.getString(KEY_W_BAND, ReadinessBand.PEAK.name) ?: ReadinessBand.PEAK.name
-        val band = runCatching { ReadinessBand.valueOf(bandName) }.getOrDefault(ReadinessBand.PEAK)
+        val bandName = prefs.getString(KEY_W_BAND, ReadinessBand.STEADY.name) ?: ReadinessBand.STEADY.name
+        val band = runCatching { ReadinessBand.valueOf(bandName) }.getOrDefault(ReadinessBand.STEADY)
         val affirmations = loadRitualPrefs().affirmations
+        val hasRealSleep = prefs.getBoolean(KEY_W_HAS_REAL_SLEEP, false)
+        val hasRealRhr = prefs.getBoolean(KEY_W_HAS_REAL_RHR, false)
         return WidgetDashboardState(
-            wakeUpClockLabel = prefs.getString(KEY_W_WAKE, "Waiting for watch") ?: "Waiting for watch",
-            readinessScore = prefs.getInt(KEY_W_SCORE, 78),
+            wakeUpClockLabel = prefs.getString(KEY_W_WAKE, "Waiting for Nothing X") ?: "Waiting for Nothing X",
+            readinessScore = if (hasRealSleep) prefs.getInt(KEY_W_SCORE, 0) else 0,
             readinessBand = band,
-            sleepHours = prefs.getFloat(KEY_W_SLEEP, 7.4f).toDouble(),
-            restingHeartRate = prefs.getInt(KEY_W_RHR, 58),
+            sleepHours = if (hasRealSleep) prefs.getFloat(KEY_W_SLEEP, 0f).toDouble() else 0.0,
+            restingHeartRate = if (hasRealRhr) prefs.getInt(KEY_W_RHR, 0) else 0,
             steps = prefs.getInt(KEY_W_STEPS, 0),
-            workoutTitle = prefs.getString(KEY_W_WORKOUT, "Surya Namskar & Core Strength (40m)")
-                ?: "Surya Namskar & Core Strength (40m)",
+            workoutTitle = prefs.getString(KEY_W_WORKOUT, "Surya Namskar & Core Strength (35m)")
+                ?: "Surya Namskar & Core Strength (35m)",
             morningAffirmation = prefs.getString(KEY_W_AFFIRMATION, affirmations.first())
                 ?: affirmations.first(),
             nextMeetingSummary = prefs.getString(KEY_W_NEXT_MEET, "Tap Open OS for 3-Account Auto-Sync")
                 ?: "Tap Open OS for 3-Account Auto-Sync",
             openRemindersCount = prefs.getInt(KEY_W_REMINDERS, 0),
-            lastUpdatedLabel = prefs.getString(KEY_W_UPDATED, "Tap Sync") ?: "Tap Sync",
+            lastUpdatedLabel = prefs.getString(KEY_W_UPDATED, "Tap Sync Watch") ?: "Tap Sync Watch",
+            hasRealSleepData = hasRealSleep,
+            hasRealRhrData = hasRealRhr,
+            sleepSessionsFound = prefs.getInt(KEY_W_SLEEP_SESSIONS, 0),
+            sleepOriginLabel = prefs.getString(KEY_W_SLEEP_ORIGIN, "No sleep synced yet")
+                ?: "No sleep synced yet",
+            lastWakeIso = prefs.getString(KEY_W_WAKE_ISO, null),
+            lastSyncDateIso = prefs.getString(KEY_W_SYNC_DATE, null),
+            lastSyncDiagnostic = prefs.getString(
+                KEY_W_DIAGNOSTIC,
+                "Open Nothing X once each morning so it writes sleep to Health Connect, then tap Sync Watch."
+            ) ?: "Open Nothing X once each morning so it writes sleep to Health Connect, then tap Sync Watch.",
         )
     }
 
@@ -133,6 +152,13 @@ class RitualStore(context: Context) {
             .putString(KEY_W_NEXT_MEET, state.nextMeetingSummary)
             .putInt(KEY_W_REMINDERS, state.openRemindersCount)
             .putString(KEY_W_UPDATED, state.lastUpdatedLabel)
+            .putBoolean(KEY_W_HAS_REAL_SLEEP, state.hasRealSleepData)
+            .putBoolean(KEY_W_HAS_REAL_RHR, state.hasRealRhrData)
+            .putInt(KEY_W_SLEEP_SESSIONS, state.sleepSessionsFound)
+            .putString(KEY_W_SLEEP_ORIGIN, state.sleepOriginLabel)
+            .putString(KEY_W_WAKE_ISO, state.lastWakeIso)
+            .putString(KEY_W_SYNC_DATE, state.lastSyncDateIso)
+            .putString(KEY_W_DIAGNOSTIC, state.lastSyncDiagnostic)
             .apply()
     }
 
@@ -143,6 +169,9 @@ class RitualStore(context: Context) {
         private const val KEY_WIN_START_M = "win_start_m"
         private const val KEY_WIN_END_H = "win_end_h"
         private const val KEY_WIN_END_M = "win_end_m"
+        private const val KEY_FALLBACK_ENABLED = "fallback_enabled"
+        private const val KEY_FALLBACK_H = "fallback_h"
+        private const val KEY_FALLBACK_M = "fallback_m"
         private const val KEY_AFFIRMATIONS = "affirmations_json"
         private const val KEY_DAILY_TODOS = "daily_todos_json"
         private const val KEY_LAST_TRIGGER_DATE = "last_trigger_date"
@@ -159,5 +188,12 @@ class RitualStore(context: Context) {
         private const val KEY_W_NEXT_MEET = "w_next_meet"
         private const val KEY_W_REMINDERS = "w_reminders"
         private const val KEY_W_UPDATED = "w_updated"
+        private const val KEY_W_HAS_REAL_SLEEP = "w_has_real_sleep"
+        private const val KEY_W_HAS_REAL_RHR = "w_has_real_rhr"
+        private const val KEY_W_SLEEP_SESSIONS = "w_sleep_sessions"
+        private const val KEY_W_SLEEP_ORIGIN = "w_sleep_origin"
+        private const val KEY_W_WAKE_ISO = "w_wake_iso"
+        private const val KEY_W_SYNC_DATE = "w_sync_date"
+        private const val KEY_W_DIAGNOSTIC = "w_diagnostic"
     }
 }

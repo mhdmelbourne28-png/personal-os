@@ -88,7 +88,7 @@ private fun PersonalOsWidgetContent(state: WidgetDashboardState) {
                 )
             }
             Text(
-                text = "${state.readinessScore} ${state.readinessBand.label}",
+                text = if (state.hasRealSleepData) "${state.readinessScore} ${state.readinessBand.label}" else "SYNC",
                 modifier = GlanceModifier
                     .background(badgeBg)
                     .cornerRadius(12.dp)
@@ -127,8 +127,10 @@ private fun PersonalOsWidgetContent(state: WidgetDashboardState) {
             maxLines = 1,
             style = TextStyle(color = accentGold, fontSize = 12.sp, fontWeight = FontWeight.Medium),
         )
+        val sleepText = if (state.hasRealSleepData) "${"%.1f".format(state.sleepHours)}h" else "No sleep yet"
+        val rhrText = if (state.hasRealRhrData) "${state.restingHeartRate} bpm" else "—"
         Text(
-            text = "Sleep ${"%.1f".format(state.sleepHours)}h • RHR ${state.restingHeartRate} bpm • ${state.steps} steps",
+            text = "Sleep $sleepText • RHR $rhrText • ${state.steps} steps",
             maxLines = 1,
             style = TextStyle(color = textMuted, fontSize = 11.sp),
         )
